@@ -116,7 +116,7 @@ class EnvUtil {
   }
 
   static isLocalRpc(chain) {
-    return this.getDeploymentEnv().includes('local') && !!this.getCustomRpcUrl(chain);
+    return Boolean(this.getDeploymentEnv()?.includes('local')) && !!this.getCustomRpcUrl(chain);
   }
 }
 

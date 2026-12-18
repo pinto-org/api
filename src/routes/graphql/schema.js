@@ -2,14 +2,17 @@ const { SG_CACHE_CONFIG } = require('../../repository/subgraph/cache-config');
 const SubgraphCache = require('../../repository/subgraph/subgraph-cache');
 
 class GraphQLSchema {
-  static async getTypeDefsAndResolvers() {
+  static async getTypeDefsAndResolvers({ signal } = {}) {
     const subgraphQueries = Object.values(SG_CACHE_CONFIG).reduce((acc, next) => {
       (acc[next.subgraph] ??= []).push(next.queryName);
       return acc;
     }, {});
     let introspection = {};
     for (const subgraphName in subgraphQueries) {
-      introspection = { ...introspection, ...(await SubgraphCache.introspect(subgraphName)) };
+      if (signal?.aborted) {
+        throw new Error('GraphQL initialization aborted');
+      }
+      introspection = { ...introspection, ...(await SubgraphCache.introspect(subgraphName, { signal })) };
     }
 
     const typeDefs = `

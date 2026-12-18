@@ -13,7 +13,7 @@ const Koa = require('koa');
 const bodyParser = require('koa-bodyparser');
 const Router = require('koa-router');
 const cors = require('@koa/cors');
-const { activateJobs } = require('./scheduled/cron-schedule.js');
+const CronSchedule = require('./scheduled/cron-schedule.js');
 const { sequelize } = require('./repository/postgres/models/index.js');
 const { formatBigintDecimal } = require('./utils/bigint.js');
 const AsyncContext = require('./utils/async/context.js');
@@ -22,27 +22,43 @@ const ChainUtil = require('./utils/chain.js');
 const AlchemyUtil = require('./datasources/alchemy.js');
 const StartupSeeder = require('./repository/postgres/startup-seeders/startup-seeder.js');
 const WebsocketTaskTrigger = require('./scheduled/websocket.js');
+const Discord = require('./utils/discord.js');
 
-async function appStartup() {
-  // Activate whichever cron jobs are configured, if any
-  const cronJobs = EnvUtil.getEnabledCronJobs();
-  if (cronJobs.length > 0) {
-    activateJobs(cronJobs);
+const GRAPHQL_RETRY_COOLDOWN_MS = 30 * 1000;
+const GRAPHQL_INIT_TIMEOUT_MS = 60 * 1000;
+const UNHANDLED_REJECTION_ALERT_COOLDOWN_MS = 60 * 1000;
+const FATAL_ALERT_TIMEOUT_MS = 3 * 1000;
+
+function errorMessage(err) {
+  return err?.message ?? String(err);
+}
+
+function sendStartupAlert(message) {
+  if (typeof Discord.sendWebhookMessage !== 'function') {
+    return Promise.resolve();
   }
+  return Promise.resolve()
+    .then(() => Discord.sendWebhookMessage(message))
+    .catch((err) => console.error('Failed to send startup alert webhook:', err));
+}
 
-  for (const chain of EnvUtil.getEnabledChains()) {
-    await AlchemyUtil.ready(chain);
-  }
+function withTimeout(promise, timeoutMs, label, onTimeout) {
+  let timer;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      onTimeout?.();
+      reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
+}
 
-  // This can be useful for local development, though migrations should be used instead
-  // sequelize.sync();
-
-  // Long-running async seeder process, the api will come online before this is complete.
-  StartupSeeder.seedDatabase();
-
-  // Websocket begins listening for events
-  WebsocketTaskTrigger.listen();
-
+async function appStartup({
+  port = 3000,
+  graphqlRetryCooldownMs = GRAPHQL_RETRY_COOLDOWN_MS,
+  graphqlInitTimeoutMs = GRAPHQL_INIT_TIMEOUT_MS
+} = {}) {
   const app = new Koa();
 
   app.use(
@@ -122,23 +138,160 @@ async function appStartup() {
   app.use(inflowRoutes.routes());
   app.use(inflowRoutes.allowedMethods());
 
+  let graphqlMiddleware = null;
+  let graphqlInitPromise = null;
+  let lastGraphqlFailureAt = 0;
+  let graphqlFailureAlerted = false;
+
+  const ensureGraphqlInitialized = () => {
+    if (graphqlMiddleware || graphqlInitPromise) {
+      return graphqlInitPromise;
+    }
+    if (lastGraphqlFailureAt && Date.now() - lastGraphqlFailureAt < graphqlRetryCooldownMs) {
+      return null;
+    }
+    const controller = new AbortController();
+    const rawInitPromise = Promise.resolve().then(() =>
+      initGraphql.createGraphqlMiddleware({ signal: controller.signal })
+    );
+    // If rawInitPromise resolves after abort/timeout, explicitly stop the stale ApolloServer to prevent leaks
+    rawInitPromise
+      .then((middleware) => {
+        if (controller.signal.aborted && typeof middleware?.stop === 'function') {
+          return middleware.stop().catch(() => {});
+        }
+      })
+      .catch(() => {});
+
+    graphqlInitPromise = withTimeout(
+      rawInitPromise,
+      graphqlInitTimeoutMs,
+      'GraphQL initialization',
+      () => controller.abort()
+    )
+      .then((middleware) => {
+        graphqlMiddleware = middleware;
+        lastGraphqlFailureAt = 0;
+        graphqlFailureAlerted = false;
+        console.log('GraphQL initialized');
+      })
+      .catch((err) => {
+        lastGraphqlFailureAt = Date.now();
+        console.error('GraphQL initialization failed:', err);
+        if (!graphqlFailureAlerted) {
+          graphqlFailureAlerted = true;
+          sendStartupAlert(`GraphQL initialization failed (REST API remains online): ${errorMessage(err)}`);
+        }
+      })
+      .finally(() => {
+        graphqlInitPromise = null;
+      });
+    return graphqlInitPromise;
+  };
+
   const router = new Router();
   router.get('/healthcheck', async (ctx) => {
     ctx.body = 'healthy';
   });
-
-  await initGraphql(router);
+  router.all('/graphql', async (ctx, next) => {
+    if (!graphqlMiddleware) {
+      ensureGraphqlInitialized();
+      ctx.status = 503;
+      ctx.set('Retry-After', String(Math.ceil(graphqlRetryCooldownMs / 1000)));
+      ctx.body = {
+        message: lastGraphqlFailureAt
+          ? 'GraphQL is temporarily unavailable, please retry shortly.'
+          : 'GraphQL is initializing, please retry shortly.'
+      };
+      return;
+    }
+    return await graphqlMiddleware(ctx, next);
+  });
 
   app.use(router.routes()).use(router.allowedMethods());
 
-  app.listen(3000, () => {
-    console.log('Server running on port 3000');
+  const server = await new Promise((resolve, reject) => {
+    const httpServer = app.listen(port);
+    const onError = (err) => {
+      httpServer.off('listening', onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      httpServer.off('error', onError);
+      const addr = httpServer.address();
+      const boundPort = typeof addr === 'object' && addr ? addr.port : port;
+      console.log(`Server running on port ${boundPort}`);
+      resolve(httpServer);
+    };
+    httpServer.once('error', onError);
+    httpServer.once('listening', onListening);
+  });
+
+  // Initialize GraphQL asynchronously so REST routes and /healthcheck come online immediately
+  ensureGraphqlInitialized();
+
+  for (const chain of EnvUtil.getEnabledChains() ?? []) {
+    try {
+      await AlchemyUtil.ready(chain);
+    } catch (err) {
+      console.error(`AlchemyUtil.ready(${chain}) failed:`, err);
+      sendStartupAlert(`AlchemyUtil.ready(${chain}) failed: ${errorMessage(err)}`);
+    }
+  }
+
+  // Activate whichever cron jobs are configured, if any
+  const cronJobs = EnvUtil.getEnabledCronJobs();
+  if (cronJobs?.length > 0) {
+    try {
+      CronSchedule.activateJobs(cronJobs);
+    } catch (err) {
+      console.error('activateJobs failed:', err);
+      sendStartupAlert(`activateJobs failed: ${errorMessage(err)}`);
+    }
+  }
+
+  // Long-running async seeder process, the api will come online before this is complete.
+  Promise.resolve()
+    .then(() => StartupSeeder.seedDatabase())
+    .catch((err) => {
+      console.error('StartupSeeder failed:', err);
+      sendStartupAlert(`StartupSeeder failed: ${errorMessage(err)}`);
+    });
+
+  // Websocket begins listening for events
+  Promise.resolve()
+    .then(() => WebsocketTaskTrigger.listen())
+    .catch((err) => {
+      console.error('WebsocketTaskTrigger.listen() failed:', err);
+      sendStartupAlert(`WebsocketTaskTrigger failed on startup: ${errorMessage(err)}`);
+    });
+
+  return { app, server };
+}
+
+if (require.main === module) {
+  appStartup().catch(async (err) => {
+    process.exitCode = 1;
+    console.error('appStartup failed:', err);
+    await withTimeout(
+      sendStartupAlert(`appStartup failed: ${errorMessage(err)}`),
+      FATAL_ALERT_TIMEOUT_MS,
+      'Startup failure alert'
+    ).catch(() => {});
+    process.exit(1);
+  });
+
+  // Unhandled promise rejection handler prevents api restart under those circumstances.
+  // Ideally potential promise rejections are handled locally but that may not be the case.
+  let lastUnhandledRejectionAlertAt = 0;
+  process.on('unhandledRejection', (reason, promise) => {
+    console.log('Unhandled Rejection at:', promise, 'reason:', reason);
+    const now = Date.now();
+    if (now - lastUnhandledRejectionAlertAt >= UNHANDLED_REJECTION_ALERT_COOLDOWN_MS) {
+      lastUnhandledRejectionAlertAt = now;
+      sendStartupAlert(`Unhandled rejection: ${errorMessage(reason)}`);
+    }
   });
 }
-appStartup();
 
-// Unhandled promise rejection handler prevents api restart under those circumstances.
-// Ideally potential promise rejections are handled locally but that may not be the case.
-process.on('unhandledRejection', (reason, promise) => {
-  console.log('Unhandled Rejection at:', promise, 'reason:', reason);
-});
+module.exports = { appStartup };

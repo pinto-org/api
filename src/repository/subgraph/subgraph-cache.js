@@ -25,24 +25,39 @@ class SubgraphCache {
     return aggregated;
   }
 
-  static async clear(sgName) {
+  static async clear(sgName, { signal } = {}) {
     let cursor = '0';
     do {
+      if (signal?.aborted) {
+        throw new Error('GraphQL initialization aborted');
+      }
       const reply = await redisClient.scan(cursor, {
         MATCH: `sg:${sgName}:*`,
         COUNT: 100
       });
-      if (reply.keys.length > 0) {
-        await redisClient.del(...reply.keys);
+      if (signal?.aborted) {
+        throw new Error('GraphQL initialization aborted');
       }
-      cursor = reply.cursor;
+      if (reply.keys.length > 0) {
+        await redisClient.del(reply.keys);
+      }
+      cursor = String(reply.cursor);
     } while (cursor !== '0');
   }
 
-  static async introspect(sgName) {
-    const { deployment, schema } = await CommonSubgraphRepository.introspect(sgName);
+  static async introspect(sgName, { signal } = {}) {
+    if (signal?.aborted) {
+      throw new Error('GraphQL initialization aborted');
+    }
+    const { deployment, schema } = await CommonSubgraphRepository.introspect(sgName, { signal });
+    if (signal?.aborted) {
+      throw new Error('GraphQL initialization aborted');
+    }
 
     const fromCache = (await redisClient.get(`sg-deployment:${sgName}`)) === deployment;
+    if (signal?.aborted) {
+      throw new Error('GraphQL initialization aborted');
+    }
 
     // Find the underlying types for each enabled query
     const queryInfo = {};
@@ -70,17 +85,26 @@ class SubgraphCache {
       });
     }
 
+    if (signal?.aborted) {
+      throw new Error('GraphQL initialization aborted');
+    }
     if (!fromCache) {
-      await this._newDeploymentDetected(sgName, deployment);
+      await this._newDeploymentDetected(sgName, deployment, { signal });
     }
 
+    if (signal?.aborted) {
+      throw new Error('GraphQL initialization aborted');
+    }
     this.introspectionDeployment[sgName] = deployment;
     return (this.initialIntrospection[sgName] = queryInfo);
   }
 
-  static async _newDeploymentDetected(sgName, deployment) {
+  static async _newDeploymentDetected(sgName, deployment, { signal } = {}) {
     Log.info(`New deployment detected; clearing subgraph cache for ${sgName}`);
-    await this.clear(sgName);
+    await this.clear(sgName, { signal });
+    if (signal?.aborted) {
+      throw new Error('GraphQL initialization aborted');
+    }
     await redisClient.set(`sg-deployment:${sgName}`, deployment);
   }
 
