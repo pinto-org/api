@@ -229,7 +229,9 @@ class TractorService {
       if (service) {
         await service.orderCancelled(dto);
       }
+      return dto;
     }
+    return null;
   }
 }
 module.exports = TractorService;

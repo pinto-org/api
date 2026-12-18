@@ -28,6 +28,9 @@ class TractorOrderRepository {
   }
 
   static async findByBlueprintHash(blueprintHash) {
+    if (typeof sequelize.models.TractorOrder?.findOne !== 'function') {
+      return null;
+    }
     return await sequelize.models.TractorOrder.findOne({
       where: { blueprintHash },
       transaction: AsyncContext.getOrUndef('transaction')

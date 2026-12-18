@@ -57,7 +57,9 @@ class SowOrderDto {
   }
 
   async updateFieldsUponExecution(executionEvents) {
-    const sowEvt = executionEvents.find((e) => e.name === 'Sow');
+    const sowEvt =
+      executionEvents.find((e) => e.name === 'Sow' && BigInt(e.args.beans) > 0n) ??
+      executionEvents.find((e) => e.name === 'Sow');
     this.pintoSownCounter += BigInt(sowEvt.args.beans);
     this.lastExecutedSeason = Number(await Contracts.getBeanstalk().season({ blockTag: sowEvt.rawLog.blockNumber }));
     this.orderComplete = !!executionEvents.find((e) => e.name === 'SowOrderComplete');

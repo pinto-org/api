@@ -6,7 +6,9 @@ class SowExecutionDto {
   constructor(type, d) {
     if (type === 'data') {
       const { baseExecutionDto, innerEvents } = d;
-      const sowEvt = innerEvents.find((e) => e.name === 'Sow');
+      const sowEvt =
+        innerEvents.find((e) => e.name === 'Sow' && BigInt(e.args.beans) > 0n) ??
+        innerEvents.find((e) => e.name === 'Sow');
       const sowReferralEvt = innerEvents.find((e) => e.name === 'SowReferral');
 
       this.id = baseExecutionDto.id;
@@ -37,11 +39,11 @@ class SowExecutionDto {
         .map(Number)
         .map((index) => BlueprintConstants.tokenIndexReverseMap()[index]);
       this.usedGrownStalkPerBdv = d.usedGrownStalkPerBdv;
-      this.referrer = d.referrer;
-      this.referrerPods = d.referrerPods;
-      this.referrerPlaceInLine = d.referrerPlaceInLine;
-      this.refereePods = d.refereePods;
-      this.refereePlaceInLine = d.refereePlaceInLine;
+      this.referrer = d.referrer ?? null;
+      this.referrerPods = d.referrerPods ?? null;
+      this.referrerPlaceInLine = d.referrerPlaceInLine ?? null;
+      this.refereePods = d.refereePods ?? null;
+      this.refereePlaceInLine = d.refereePlaceInLine ?? null;
     }
   }
 
@@ -49,7 +51,9 @@ class SowExecutionDto {
     const sowExecutionDto = new SowExecutionDto('data', sowExecutionContext);
 
     // Assign place in line
-    const sowEvt = sowExecutionContext.innerEvents.find((e) => e.name === 'Sow');
+    const sowEvt =
+      sowExecutionContext.innerEvents.find((e) => e.name === 'Sow' && BigInt(e.args.beans) > 0n) ??
+      sowExecutionContext.innerEvents.find((e) => e.name === 'Sow');
     const harvestableIndex = await Contracts.getBeanstalk().harvestableIndex(sowEvt.args.fieldId, {
       blockTag: sowEvt.rawLog.blockNumber
     });
@@ -57,8 +61,12 @@ class SowExecutionDto {
 
     const sowReferralEvt = sowExecutionContext.innerEvents.find((e) => e.name === 'SowReferral');
     if (sowReferralEvt) {
-      sowExecutionDto.referrerPlaceInLine = BigInt(sowReferralEvt.args.referrerIndex) - BigInt(harvestableIndex);
-      sowExecutionDto.refereePlaceInLine = BigInt(sowReferralEvt.args.refereeIndex) - BigInt(harvestableIndex);
+      if (BigInt(sowReferralEvt.args.referrerPods) > 0n) {
+        sowExecutionDto.referrerPlaceInLine = BigInt(sowReferralEvt.args.referrerIndex) - BigInt(harvestableIndex);
+      }
+      if (BigInt(sowReferralEvt.args.refereePods) > 0n) {
+        sowExecutionDto.refereePlaceInLine = BigInt(sowReferralEvt.args.refereeIndex) - BigInt(harvestableIndex);
+      }
     }
 
     // Assign usedTokens, usedGrownStalkPerBdv according to withdraw events
