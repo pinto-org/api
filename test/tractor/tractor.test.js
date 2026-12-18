@@ -86,6 +86,49 @@ describe('TractorTask', () => {
       metaSpy = jest.spyOn(AppMetaService, 'setLastTractorUpdate').mockImplementation(() => {});
     });
 
+    test.each([
+      [110, 110, true],
+      [20010, 10010, false]
+    ])('Bounds the Sunrise and order queries at head %i', async (head, end, caughtUp) => {
+      TaskRangeUtil.getUpdateInfo.mockRestore();
+      const getBlock = jest.fn().mockResolvedValue({ number: head });
+      AlchemyUtil.providerForChain.mockReturnValue({ getBlock });
+      SnapshotSowService.nextSnapshotBlock.mockReturnValue(Number.MAX_SAFE_INTEGER);
+      jest.spyOn(TractorConstants, 'knownBlueprints').mockReturnValue({});
+      const logs = FilterLogs.getBeanstalkEvents.mockReset().mockResolvedValue([]);
+
+      await TractorTask.update();
+
+      expect(getBlock).toHaveBeenCalledTimes(1);
+      expect(logs).toHaveBeenNthCalledWith(1, ['Sunrise'], { fromBlock: 11, toBlock: end });
+      expect(logs).toHaveBeenNthCalledWith(2, expect.arrayContaining(['Tractor']), { fromBlock: 11, toBlock: end });
+      expect(metaSpy).toHaveBeenCalledWith(end);
+      expect(TractorTask.isCaughtUp()).toBe(caughtUp);
+    });
+
+    test.each([10, 9])('Skips log queries when the head %i is at or behind the cursor', async (head) => {
+      TaskRangeUtil.getUpdateInfo.mockRestore();
+      AlchemyUtil.providerForChain.mockReturnValue({ getBlock: jest.fn().mockResolvedValue({ number: head }) });
+
+      expect(await TractorTask.update()).toBe(false);
+      expect(FilterLogs.getBeanstalkEvents).not.toHaveBeenCalled();
+      expect(SiloEvents.getSiloDepositEvents).not.toHaveBeenCalled();
+      expect(metaSpy).not.toHaveBeenCalled();
+    });
+
+    test('Stops at the first snapshot and keeps the remaining blocks queued', async () => {
+      TaskRangeUtil.getUpdateInfo.mockResolvedValue({ lastUpdate: 10, updateBlock: 1500, isCaughtUp: true });
+      SnapshotSowService.nextSnapshotBlock.mockReturnValue(1000);
+      jest.spyOn(TractorConstants, 'knownBlueprints').mockReturnValue({});
+
+      await TractorTask.update();
+
+      expect(SnapshotSowService.nextSnapshotBlock).toHaveBeenCalledWith(10, 1000);
+      expect(SnapshotSowService.takeSnapshot).toHaveBeenCalledWith(1000);
+      expect(metaSpy).toHaveBeenCalledWith(1000);
+      expect(TractorTask.isCaughtUp()).toBe(false);
+    });
+
     test('Passes events to correct handlers', async () => {
       jest.spyOn(TractorConstants, 'knownBlueprints').mockReturnValue({});
 

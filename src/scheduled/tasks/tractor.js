@@ -69,26 +69,26 @@ class TractorTask extends IndexingTask {
       await this._runStartupUnknownOrderBackfill(meta);
     }
 
-    // Determine which blocks to take any snapshots at
-    const sunrise = await FilterLogs.getBeanstalkEvents(['Sunrise'], {
-      fromBlock: meta.lastUpdate + 1,
-      toBlock: meta.lastUpdate + MAX_BLOCKS
+    // Use the same head for the Sunrise lookup and the event scan. Some RPCs reject future blocks.
+    let { lastUpdate, updateBlock, isCaughtUp } = await TaskRangeUtil.getUpdateInfo(meta, MAX_BLOCKS, {
+      // Orders can be published or cancelled even while the protocol is paused.
+      skipPausedRange: false
     });
+    const sunrise =
+      updateBlock > lastUpdate
+        ? await FilterLogs.getBeanstalkEvents(['Sunrise'], { fromBlock: lastUpdate + 1, toBlock: updateBlock })
+        : [];
     sunrise.sort((a, b) => a.rawLog.blockNumber - b.rawLog.blockNumber);
     const nextSunriseBlock = sunrise[0]?.rawLog.blockNumber;
     const snapshotPlan = {};
     for (const service of SNAPSHOT_SERVICES) {
-      const block = service.nextSnapshotBlock(meta.lastUpdate, nextSunriseBlock);
+      const block = service.nextSnapshotBlock(lastUpdate, nextSunriseBlock);
       (snapshotPlan[block] ??= []).push(service);
+      if (block < updateBlock) {
+        updateBlock = block;
+        isCaughtUp = false;
+      }
     }
-
-    let { lastUpdate, updateBlock, isCaughtUp } = await TaskRangeUtil.getUpdateInfo(meta, MAX_BLOCKS, {
-      maxReturnBlock: Math.min(...Object.keys(snapshotPlan).map(Number)),
-      // In the case of a pause, need to continue processing PublishRequisition/CancelBlueprint, which don't depend on any diamond
-      // onchain function. Tractor would never emit.
-      // The snapshot will however avoid calling view functions with blocks during the pause.
-      skipPausedRange: false
-    });
 
     if (EnvUtil.getDevTractor().useRecentBlock && EnvUtil.isLocalRpc(C().CHAIN)) {
       const latestBlock = (await C().RPC.getBlock()).number;
@@ -96,8 +96,8 @@ class TractorTask extends IndexingTask {
       updateBlock = latestBlock;
     }
 
-    if (lastUpdate === updateBlock) {
-      Log.info(`Skipping task; last update is the same as the suggested update block.`);
+    if (lastUpdate >= updateBlock) {
+      Log.info(`Skipping task because there are no newer blocks to index.`);
       if (this._pendingBackfillPublishers.size > 0) {
         await this._refreshPendingBackfillPublishers();
       }
