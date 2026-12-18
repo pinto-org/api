@@ -2,9 +2,10 @@
 // triggers the appropriate task to run immediately. The tasks decide what to do with the provided events.
 
 const { C } = require('../constants/runtime-constants');
+const AlchemyUtil = require('../datasources/alchemy');
 const Beanstalk = require('../datasources/contracts/upgradeable/beanstalk');
 const SeasonService = require('../service/season-service');
-const { sendWebhookMessage } = require('../utils/discord');
+const Discord = require('../utils/discord');
 const Log = require('../utils/logging');
 const DepositsTask = require('./tasks/deposits');
 const InflowsTask = require('./tasks/inflows');
@@ -30,7 +31,41 @@ const EVENT_TASKS = {
 };
 
 class WebsocketTaskTrigger {
-  static listen(c = C()) {
+  static async listen(c = C()) {
+    if (!c.WS) {
+      Log.info(`Websocket unavailable for chain ${c.CHAIN}; skipping live event listener.`);
+      return;
+    }
+
+    const alchemy = AlchemyUtil.alchemyForChain?.(c.CHAIN);
+    if (typeof alchemy?.config?.getWebSocketProvider === 'function') {
+      const wsProvider = await alchemy.config.getWebSocketProvider();
+      let wsErrorAlerted = false;
+      const onWsError = (err) => {
+        const message = err?.message ?? err?.error?.message ?? (typeof err === 'string' ? err : err?.type ?? String(err));
+        Log.info(`Websocket provider error on chain ${c.CHAIN}:`, err);
+        if (!wsErrorAlerted && typeof Discord.sendWebhookMessage === 'function') {
+          wsErrorAlerted = true;
+          Promise.resolve()
+            .then(() => Discord.sendWebhookMessage(`Websocket connection error on chain ${c.CHAIN}: ${message}`))
+            .catch(() => {});
+        }
+      };
+      const onWsOpen = () => {
+        wsErrorAlerted = false;
+      };
+      const socket = wsProvider?._websocket;
+      if (typeof socket?.addEventListener === 'function') {
+        socket.addEventListener('error', onWsError);
+        socket.addEventListener('down', () => onWsError('WebSocket connection down'));
+        socket.addEventListener('open', onWsOpen);
+        socket.addEventListener('reopen', onWsOpen);
+      } else if (typeof socket?.on === 'function') {
+        socket.on('error', onWsError);
+        socket.on('open', onWsOpen);
+      }
+    }
+
     const interfaces = Beanstalk.getAllInterfaces(c);
 
     const topics = [];
@@ -71,9 +106,11 @@ class WebsocketTaskTrigger {
         if (log.removed) {
           // If this occurs in practice, we may need to start handling it if the underlying task executors
           // are not reorg-resistant.
-          sendWebhookMessage(
-            `Chain reorg encountered at block ${log.blockNumber}? ${parsedLog.name} log was removed (${log.transactionHash})`
-          );
+          if (typeof Discord.sendWebhookMessage === 'function') {
+            Discord.sendWebhookMessage(
+              `Chain reorg encountered at block ${log.blockNumber}? ${parsedLog.name} log was removed (${log.transactionHash})`
+            );
+          }
         }
       }
     );

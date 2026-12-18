@@ -26,17 +26,21 @@ class AlchemyUtil {
 
   static {
     for (const chain of EnvUtil.getEnabledChains()) {
-      if (EnvUtil.getCustomRpcUrl(chain)) {
-        this._providers[chain] = this._makeProvider(chain, EnvUtil.getCustomRpcUrl(chain));
-      } else {
+      const apiKey = EnvUtil.getAlchemyKey();
+      if (apiKey && !EnvUtil.isLocalRpc(chain)) {
         const settings = {
-          apiKey: EnvUtil.getAlchemyKey(),
+          apiKey,
           network: `${chain}-mainnet` // Of type alchemy-sdk.Network
         };
         this._alchemies[chain] = new Alchemy(settings);
+      }
+
+      if (EnvUtil.getCustomRpcUrl(chain)) {
+        this._providers[chain] = this._makeProvider(chain, EnvUtil.getCustomRpcUrl(chain));
+      } else {
         this._providers[chain] = this._makeProvider(
           chain,
-          `https://${chain}-mainnet.g.alchemy.com/v2/${EnvUtil.getAlchemyKey()}`
+          `https://${chain}-mainnet.g.alchemy.com/v2/${apiKey}`
         );
       }
     }

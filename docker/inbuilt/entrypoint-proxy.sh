@@ -22,13 +22,23 @@ until pg_isready -h "$pg_host" -p "$pg_port"; do
 done
 echo "Postgres is up"
 
-# Wait for Redis
+# Wait for Redis (bounded by wall-clock deadline so a Redis outage or hang never blocks API startup)
 echo "Waiting for Redis at $redis_host:$redis_port..."
-until redis-cli -h "$redis_host" -p "$redis_port" ping 2>&1 | grep -q "PONG"; do
+redis_ready=0
+redis_deadline=$(( $(date +%s) + 30 ))
+while [ "$(date +%s)" -lt "$redis_deadline" ]; do
+  if timeout 3 redis-cli -h "$redis_host" -p "$redis_port" ping 2>&1 | grep -q "PONG"; then
+    redis_ready=1
+    break
+  fi
   echo "Redis is unavailable - sleeping"
   sleep 1
 done
-echo "Redis is up"
+if [ "$redis_ready" -eq 1 ]; then
+  echo "Redis is up"
+else
+  echo "Redis is still unavailable after 30s - continuing startup (REST remains online; GraphQL/cache degraded until Redis recovers)"
+fi
 
 echo "Running any sequelize migrations/seeders..."
 if [ "$NODE_ENV" != "indexing" ]; then

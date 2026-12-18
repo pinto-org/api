@@ -22,7 +22,7 @@ class RuntimeConstants {
         if (property === 'RPC') {
           return AlchemyUtil.providerForChain(chain);
         } else if (property === 'WS') {
-          return AlchemyUtil.alchemyForChain(chain).ws;
+          return AlchemyUtil.alchemyForChain(chain)?.ws;
         }
         let constants;
         if (chain) {

@@ -49,6 +49,13 @@ describe('WebsocketTaskTrigger', () => {
     jest.spyOn(SeasonService, 'handleSunrise').mockImplementation(() => {});
   });
 
+  afterEach(() => {
+    const AlchemyUtil = require('../../src/datasources/alchemy');
+    delete AlchemyUtil.alchemyForChain;
+    const Discord = require('../../src/utils/discord');
+    delete Discord.sendWebhookMessage;
+  });
+
   test('Registers websocket listener with correct filter', async () => {
     await WebsocketTaskTrigger.listen(mockConstants);
 
@@ -58,6 +65,56 @@ describe('WebsocketTaskTrigger', () => {
     expect(filter.address).toEqual([mockConstants.BEANSTALK]);
     expect(filter.topics).toEqual([expect.arrayContaining(['sunrise_topic', 'adddeposit_topic', 'tractor_topic'])]);
     expect(callback).toBeDefined();
+  });
+
+  test('Skips cleanly when websocket is unavailable', async () => {
+    await WebsocketTaskTrigger.listen({ ...mockConstants, WS: undefined });
+
+    expect(Beanstalk.getAllInterfaces).not.toHaveBeenCalled();
+    expect(mockWS.on).not.toHaveBeenCalled();
+  });
+
+  test('Propagates async Alchemy WebSocket provider initialization errors', async () => {
+    const AlchemyUtil = require('../../src/datasources/alchemy');
+    AlchemyUtil.alchemyForChain = jest.fn().mockReturnValue({
+      config: {
+        getWebSocketProvider: jest.fn().mockRejectedValue(new Error('ws auth failed'))
+      }
+    });
+
+    await expect(WebsocketTaskTrigger.listen(mockConstants)).rejects.toThrow('ws auth failed');
+    expect(mockWS.on).not.toHaveBeenCalled();
+  });
+
+  test('Alerts Discord once when SturdyWebSocket emits error/down and resets on open/reopen', async () => {
+    const AlchemyUtil = require('../../src/datasources/alchemy');
+    const Discord = require('../../src/utils/discord');
+    Discord.sendWebhookMessage = jest.fn().mockResolvedValue();
+    const socketHandlers = {};
+    AlchemyUtil.alchemyForChain = jest.fn().mockReturnValue({
+      config: {
+        getWebSocketProvider: jest.fn().mockResolvedValue({
+          _websocket: {
+            addEventListener: jest.fn((event, fn) => {
+              socketHandlers[event] = fn;
+            })
+          }
+        })
+      }
+    });
+
+    await WebsocketTaskTrigger.listen(mockConstants);
+    socketHandlers.error({ error: new Error('handshake 401') });
+    socketHandlers.down();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(Discord.sendWebhookMessage).toHaveBeenCalledTimes(1);
+    expect(Discord.sendWebhookMessage).toHaveBeenCalledWith(expect.stringContaining('handshake 401'));
+
+    socketHandlers.reopen();
+    socketHandlers.down();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(Discord.sendWebhookMessage).toHaveBeenCalledTimes(2);
+    expect(Discord.sendWebhookMessage).toHaveBeenLastCalledWith(expect.stringContaining('WebSocket connection down'));
   });
 
   test('Parses and handles Sunrise event', async () => {

@@ -2,14 +2,29 @@ const { ApolloServer } = require('@apollo/server');
 const { koaMiddleware } = require('@as-integrations/koa');
 const GraphQLSchema = require('./schema');
 
-const initGraphql = async (router) => {
-  const { typeDefs, resolvers } = await GraphQLSchema.getTypeDefsAndResolvers();
+const createGraphqlMiddleware = async ({ signal } = {}) => {
+  const { typeDefs, resolvers } = await GraphQLSchema.getTypeDefsAndResolvers({ signal });
+  if (signal?.aborted) {
+    throw new Error('GraphQL initialization aborted');
+  }
   const apollo = new ApolloServer({
     typeDefs,
     resolvers
   });
   await apollo.start();
-
-  router.all('/graphql', koaMiddleware(apollo));
+  if (signal?.aborted) {
+    await apollo.stop().catch(() => {});
+    throw new Error('GraphQL initialization aborted');
+  }
+  const middleware = koaMiddleware(apollo);
+  middleware.stop = () => apollo.stop();
+  return middleware;
 };
+
+const initGraphql = async (router) => {
+  const middleware = await createGraphqlMiddleware();
+  router.all('/graphql', middleware);
+};
+
+initGraphql.createGraphqlMiddleware = createGraphqlMiddleware;
 module.exports = initGraphql;
