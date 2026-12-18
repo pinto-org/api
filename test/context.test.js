@@ -75,5 +75,36 @@ describe('AsyncContext', () => {
       expect(txnSpy).toHaveBeenCalledTimes(1);
       expect(mockTxn.commit).toHaveBeenCalledTimes(1);
     });
+
+    test('Rejects cleanly when transaction acquisition fails', async () => {
+      jest.spyOn(sequelize, 'transaction').mockRejectedValueOnce(new Error('pool exhausted'));
+
+      await expect(AsyncContext.sequelizeTransaction(async () => 'never')).rejects.toThrow('pool exhausted');
+    });
+
+    test('Rejects with original error when rollback also fails', async () => {
+      const mockTxn = {
+        commit: jest.fn(),
+        rollback: jest.fn().mockRejectedValue(new Error('rollback failed'))
+      };
+      jest.spyOn(sequelize, 'transaction').mockResolvedValueOnce(mockTxn);
+
+      await expect(
+        AsyncContext.sequelizeTransaction(async () => {
+          throw new Error('callback boom');
+        })
+      ).rejects.toThrow('callback boom');
+      expect(mockTxn.rollback).toHaveBeenCalledTimes(1);
+    });
+
+    test('Rejects cleanly when commit fails', async () => {
+      const mockTxn = {
+        commit: jest.fn().mockRejectedValue(new Error('commit boom')),
+        rollback: jest.fn().mockRejectedValue(new Error('already finished'))
+      };
+      jest.spyOn(sequelize, 'transaction').mockResolvedValueOnce(mockTxn);
+
+      await expect(AsyncContext.sequelizeTransaction(async () => 'ok')).rejects.toThrow('commit boom');
+    });
   });
 });

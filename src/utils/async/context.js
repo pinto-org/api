@@ -18,24 +18,26 @@ class AsyncContext {
   }
 
   // Create a context including the db transaction
-  static sequelizeTransaction(callback) {
+  static async sequelizeTransaction(callback) {
     if (AsyncContext.getOrUndef('transaction')) {
       // No need to open another transaction if one is already open
-      return callback();
+      return await callback();
     }
-    return new Promise(async (resolve, reject) => {
-      const transaction = await sequelize.transaction();
-      // Maintains current context variables if one exists
-      const currentStore = asyncLocalStorage.getStore() ?? {};
+    const transaction = await sequelize.transaction();
+    // Maintains current context variables if one exists
+    const currentStore = asyncLocalStorage.getStore() ?? {};
+    try {
+      const result = await AsyncContext.run({ transaction, ...currentStore }, callback);
+      await transaction.commit();
+      return result;
+    } catch (e) {
       try {
-        const result = await AsyncContext.run({ transaction, ...currentStore }, callback);
-        await transaction.commit();
-        resolve(result);
-      } catch (e) {
         await transaction.rollback();
-        reject(e);
+      } catch (_) {
+        // Ignore rollback failure so the original error propagates instead of hanging/masking
       }
-    });
+      throw e;
+    }
   }
 
   static get(key) {

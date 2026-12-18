@@ -27,14 +27,21 @@ class TractorOrderRepository {
     return { orders, total: count };
   }
 
-  static async findByBlueprintHash(blueprintHash) {
+  static async findByBlueprintHash(blueprintHash, { lock = false, skipLocked = false } = {}) {
     if (typeof sequelize.models.TractorOrder?.findOne !== 'function') {
-      return null;
+      return undefined;
     }
-    return await sequelize.models.TractorOrder.findOne({
+    const options = {
       where: { blueprintHash },
       transaction: AsyncContext.getOrUndef('transaction')
-    });
+    };
+    if (lock && options.transaction) {
+      options.lock = Sequelize.Transaction?.LOCK?.UPDATE ?? 'UPDATE';
+      if (skipLocked) {
+        options.skipLocked = true;
+      }
+    }
+    return await sequelize.models.TractorOrder.findOne(options);
   }
 }
 module.exports = TractorOrderRepository;

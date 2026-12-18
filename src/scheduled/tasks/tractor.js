@@ -7,8 +7,10 @@ const { logIndex } = require('../../datasources/rpc-discrepancies');
 const TractorExecutionDto = require('../../repository/dto/tractor/TractorExecutionDto');
 const TractorOrderDto = require('../../repository/dto/tractor/TractorOrderDto');
 const TractorExecutionAssembler = require('../../repository/postgres/models/assemblers/tractor/tractor-execution-assembler');
+const TractorOrderAssembler = require('../../repository/postgres/models/assemblers/tractor/tractor-order-assembler');
 const TractorExecutionRepository = require('../../repository/postgres/queries/tractor-execution-repository');
 const TractorOrderRepository = require('../../repository/postgres/queries/tractor-order-repository');
+const { sequelize } = require('../../repository/postgres/models');
 const AppMetaService = require('../../service/meta-service');
 const PriceService = require('../../service/price-service');
 const SnapshotConvertUpService = require('../../service/tractor/snapshots/snapshot-convert-up-service');
@@ -16,6 +18,7 @@ const SnapshotSowService = require('../../service/tractor/snapshots/snapshot-sow
 const TractorService = require('../../service/tractor/tractor-service');
 const Concurrent = require('../../utils/async/concurrent');
 const AsyncContext = require('../../utils/async/context');
+const Discord = require('../../utils/discord');
 const EnvUtil = require('../../utils/env');
 const Log = require('../../utils/logging');
 const TaskRangeUtil = require('../util/task-range');
@@ -23,6 +26,8 @@ const IndexingTask = require('./IndexingTask');
 
 // Maximum number of blocks to process in one invocation
 const MAX_BLOCKS = 10000;
+const MAX_UNKNOWN_ORDER_BACKFILL_ATTEMPTS = 3;
+const TRACTOR_ADVISORY_LOCK_KEY = 8453001;
 
 const SNAPSHOT_SERVICES = [SnapshotSowService, SnapshotConvertUpService];
 
@@ -42,6 +47,10 @@ const getOrSet = async (map, key, valueFn) => {
 };
 
 class TractorTask extends IndexingTask {
+  static _unknownOrderBackfillDone = false;
+  static _unknownOrderBackfillAttempts = 0;
+  static _pendingBackfillPublishers = new Set();
+
   static async handleLiveEvent(event) {
     if (['Sunrise', 'PublishRequisition', 'CancelBlueprint', 'Tractor'].includes(event.name)) {
       await this.queueExecution({ blockNumber: event.rawLog.blockNumber });
@@ -54,6 +63,10 @@ class TractorTask extends IndexingTask {
     if (!meta.lastUpdate) {
       Log.info(`Skipping task; has not been initialized yet.`);
       return false;
+    }
+
+    if (!this._unknownOrderBackfillDone) {
+      await this._runStartupUnknownOrderBackfill(meta);
     }
 
     // Determine which blocks to take any snapshots at
@@ -85,6 +98,10 @@ class TractorTask extends IndexingTask {
 
     if (lastUpdate === updateBlock) {
       Log.info(`Skipping task; last update is the same as the suggested update block.`);
+      if (this._pendingBackfillPublishers.size > 0) {
+        await this._refreshPendingBackfillPublishers();
+      }
+      this._isCaughtUp = isCaughtUp;
       return false;
     }
     Log.info(`Updating tractor for block range [${lastUpdate}, ${updateBlock}]`);
@@ -98,9 +115,21 @@ class TractorTask extends IndexingTask {
     // Identify accounts that moved silo funds since the last update. This can narrow which accounts need a periodicUpdate.
     const depositEvents = await SiloEvents.getSiloDepositEvents(lastUpdate + 1, updateBlock);
     const siloUpdateAccounts = new Set(depositEvents.map((e) => e.account));
+    const includedPendingPublishers = [...this._pendingBackfillPublishers];
+    for (const publisher of includedPendingPublishers) {
+      siloUpdateAccounts.add(publisher);
+    }
 
     // Event processing can occur in parallel, but ensure all requisitions are created first
-    await AsyncContext.sequelizeTransaction(async () => {
+    const appliedUpdate = await AsyncContext.sequelizeTransaction(async () => {
+      await this._acquireTractorAdvisoryLock();
+      const lockedMeta = await AppMetaService.getTractorMeta();
+      if (lockedMeta.lastUpdate !== meta.lastUpdate) {
+        Log.info(
+          `Skipping tractor update for [${lastUpdate}, ${updateBlock}]; meta advanced concurrently to ${lockedMeta.lastUpdate}.`
+        );
+        return false;
+      }
       await this.processEventsConcurrently(events, 'PublishRequisition', async (event) => {
         await this.handlePublishRequsition(event);
         const publisher = event.args?.requisition?.blueprint?.publisher;
@@ -141,7 +170,16 @@ class TractorTask extends IndexingTask {
       }
 
       await AppMetaService.setLastTractorUpdate(updateBlock);
+      return true;
     });
+
+    if (!appliedUpdate) {
+      return false;
+    }
+
+    for (const publisher of includedPendingPublishers) {
+      this._pendingBackfillPublishers.delete(publisher);
+    }
 
     this._isCaughtUp = isCaughtUp;
     return events.length + sunrise.length;
@@ -150,7 +188,7 @@ class TractorTask extends IndexingTask {
   static async handlePublishRequsition(event) {
     const existingOrder =
       event.args?.requisition?.blueprintHash && typeof TractorOrderRepository.findByBlueprintHash === 'function'
-        ? await TractorOrderRepository.findByBlueprintHash(event.args.requisition.blueprintHash)
+        ? await TractorOrderRepository.findByBlueprintHash(event.args.requisition.blueprintHash, { lock: true })
         : null;
     if (existingOrder?.orderType) {
       return;
@@ -213,7 +251,10 @@ class TractorTask extends IndexingTask {
   static async handleTractor(event, context = {}) {
     const [receipt, order, ethPriceUsd] = await Promise.all([
       context.receipt ?? C().RPC.getTransactionReceipt(event.rawLog.transactionHash),
-      (async () => (await TractorService.getOrders({ blueprintHash: event.args.blueprintHash })).orders[0])(),
+      (async () => {
+        await TractorOrderRepository.findByBlueprintHash(event.args.blueprintHash, { lock: true });
+        return (await TractorService.getOrders({ blueprintHash: event.args.blueprintHash })).orders[0];
+      })(),
       context.ethPriceUsd === undefined
         ? PriceService.getTokenPrice(C().WETH, { blockNumber: event.rawLog.blockNumber })
         : { usdPrice: context.ethPriceUsd }
@@ -279,132 +320,298 @@ class TractorTask extends IndexingTask {
     }
   }
 
-  /**
-   * Backfills previously indexed orders whose orderType is null but now match a known blueprint,
-   * replaying their existing executions in nonce order without duplicating tractor_execution rows.
-   */
-  static async backfillUnknownOrders() {
-    const meta = await AppMetaService.getTractorMeta();
-    if (!meta.lastUpdate) {
-      return { updatedOrders: 0, updatedExecutions: 0 };
+  static async _acquireTractorAdvisoryLock({ tryOnly = false } = {}) {
+    const transaction = AsyncContext.getOrUndef('transaction');
+    if (!transaction || typeof sequelize.query !== 'function') {
+      return true;
     }
+    if (tryOnly) {
+      const [[row]] = await sequelize.query('SELECT pg_try_advisory_xact_lock(:key) AS locked', {
+        replacements: { key: TRACTOR_ADVISORY_LOCK_KEY },
+        transaction
+      });
+      return Boolean(row?.locked);
+    }
+    await sequelize.query('SELECT pg_advisory_xact_lock(:key)', {
+      replacements: { key: TRACTOR_ADVISORY_LOCK_KEY },
+      transaction
+    });
+    return true;
+  }
 
-    let updatedOrders = 0;
-    let updatedExecutions = 0;
+  static _sendBackfillAlert(message) {
+    if (typeof Discord.sendWebhookMessage !== 'function') {
+      return;
+    }
+    Promise.resolve()
+      .then(() => Discord.sendWebhookMessage(message))
+      .catch((webhookErr) => Log.info('Failed to send tractor backfill webhook', webhookErr));
+  }
 
-    await AsyncContext.sequelizeTransaction(async () => {
-      const orderPageSize = 500;
-      const unknownOrders = [];
-      let orderSkip = 0;
-      while (true) {
-        const { orders } = await TractorService.getOrders({
-          orderType: 'UNKNOWN',
-          limit: orderPageSize,
-          skip: orderSkip
-        });
-        unknownOrders.push(...orders);
-        if (orders.length < orderPageSize) {
-          break;
+  static async _refreshPendingBackfillPublishers() {
+    const publishersToRefresh = [...this._pendingBackfillPublishers];
+    if (publishersToRefresh.length === 0) {
+      return;
+    }
+    try {
+      const refreshed = await AsyncContext.sequelizeTransaction(async () => {
+        const locked = await this._acquireTractorAdvisoryLock({ tryOnly: true });
+        if (!locked) {
+          return false;
         }
-        orderSkip += orderPageSize;
-      }
-
-      const touchedPublishers = new Set();
-
-      for (const order of unknownOrders) {
-        let matchedBlueprint = null;
-        for (const blueprintTask of Object.values(TractorConstants.knownBlueprints())) {
-          const tipAmount = await blueprintTask.tryAddRequisition(order, order.data);
-          if (tipAmount !== undefined && tipAmount !== null) {
-            order.orderType = blueprintTask.orderType;
-            order.beanTip = tipAmount;
-            await TractorService.updateOrders([order]);
-            matchedBlueprint = blueprintTask;
-            updatedOrders += 1;
-            if (order.publisher) {
-              touchedPublishers.add(order.publisher.toLowerCase());
-            }
-            break;
-          }
+        const lockedMeta = await AppMetaService.getTractorMeta();
+        if (!lockedMeta.lastUpdate) {
+          return false;
         }
-        if (!matchedBlueprint) {
-          continue;
-        }
-
-        const blueprintOrder = await matchedBlueprint.getOrder(order.blueprintHash);
-        const execPageSize = 500;
-        const executions = [];
-        let execSkip = 0;
-        while (true) {
-          const { executions: rawExecs } = await TractorExecutionRepository.findAllWithOptions({
-            criteriaList: [{ blueprintHash: order.blueprintHash }],
-            limit: execPageSize,
-            skip: execSkip
-          });
-          executions.push(...rawExecs.map((m) => TractorExecutionAssembler.fromModel(m)));
-          if (rawExecs.length < execPageSize) {
-            break;
-          }
-          execSkip += execPageSize;
-        }
-        executions.sort((a, b) => Number(a.nonce) - Number(b.nonce));
-
-        for (const exec of executions) {
-          const existingBlueprintExecs = await matchedBlueprint.getExecutions({ id: exec.id });
-          if (existingBlueprintExecs.length > 0) {
-            continue;
-          }
-          const receipt = await C().RPC.getTransactionReceipt(exec.executedTxn);
-          const txnEvents = await this._getTractorTransactionEvents(receipt);
-          const began = txnEvents.find(
-            (e) =>
-              e.name === 'TractorExecutionBegan' &&
-              e.args.blueprintHash === order.blueprintHash &&
-              Number(e.args.nonce) === Number(exec.nonce)
-          );
-          const end = txnEvents.find(
-            (e) =>
-              e.name === 'Tractor' &&
-              e.args.blueprintHash === order.blueprintHash &&
-              Number(e.args.nonce) === Number(exec.nonce)
-          );
-          if (!began || !end) {
-            throw new Error(
-              `Could not find Tractor execution bounds for ${order.blueprintHash} nonce ${exec.nonce}`
-            );
-          }
-          const innerEvents = txnEvents.filter(
-            (e) => logIndex(e.rawLog) > logIndex(began.rawLog) && logIndex(e.rawLog) < logIndex(end.rawLog)
-          );
-          const tipUsd = await matchedBlueprint.orderExecuted(blueprintOrder, exec, innerEvents);
-          if (tipUsd !== undefined && tipUsd !== null) {
-            exec.tipUsd = tipUsd;
-            await TractorService.updateExecutions([exec]);
-          }
-          updatedExecutions += 1;
-        }
-
-        if (order.cancelled) {
-          await matchedBlueprint.orderCancelled(order);
-        }
-      }
-
-      if (touchedPublishers.size > 0) {
         await Promise.all(
           Object.values(TractorConstants.knownBlueprints()).map((b) =>
             b.periodicUpdate(
               TractorService.getOrders.bind(TractorService),
               TractorService.updateOrders.bind(TractorService),
-              meta.lastUpdate,
-              touchedPublishers,
+              lockedMeta.lastUpdate,
+              new Set(publishersToRefresh),
               false
             )
           )
         );
+        return true;
+      });
+      if (refreshed) {
+        for (const publisher of publishersToRefresh) {
+          this._pendingBackfillPublishers.delete(publisher);
+        }
+      } else {
+        Log.info('Deferred post-backfill periodicUpdate due to active indexer lock; will refresh on next update.');
       }
-    });
+    } catch (e) {
+      Log.info('Post-backfill periodicUpdate failed; will retry on next update:', e);
+      this._sendBackfillAlert(`Post-backfill periodicUpdate failed; will retry on next update: ${e.message}`);
+    }
+  }
 
-    return { updatedOrders, updatedExecutions };
+  static async _runStartupUnknownOrderBackfill(meta) {
+    this._unknownOrderBackfillAttempts += 1;
+    try {
+      const { updatedOrders, updatedExecutions, failedOrders = 0 } = await this.backfillUnknownOrders(
+        meta,
+        this._pendingBackfillPublishers,
+        { skipPeriodicUpdate: true }
+      );
+      Log.info(
+        `Unknown tractor order backfill complete: updatedOrders=${updatedOrders}, updatedExecutions=${updatedExecutions}, failedOrders=${failedOrders}.`
+      );
+      if (failedOrders === 0 || this._unknownOrderBackfillAttempts >= MAX_UNKNOWN_ORDER_BACKFILL_ATTEMPTS) {
+        this._unknownOrderBackfillDone = true;
+      }
+      if (failedOrders > 0) {
+        this._sendBackfillAlert(
+          `Unknown tractor order backfill had ${failedOrders} failed order(s) (attempt ${this._unknownOrderBackfillAttempts}/${MAX_UNKNOWN_ORDER_BACKFILL_ATTEMPTS}); live indexing will continue.`
+        );
+      }
+    } catch (e) {
+      Log.info(
+        `Unknown tractor order backfill failed (attempt ${this._unknownOrderBackfillAttempts}/${MAX_UNKNOWN_ORDER_BACKFILL_ATTEMPTS}):`,
+        e
+      );
+      if (this._unknownOrderBackfillAttempts >= MAX_UNKNOWN_ORDER_BACKFILL_ATTEMPTS) {
+        this._unknownOrderBackfillDone = true;
+      }
+      this._sendBackfillAlert(
+        `Unknown tractor order backfill failed (attempt ${this._unknownOrderBackfillAttempts}/${MAX_UNKNOWN_ORDER_BACKFILL_ATTEMPTS}): ${e.message}`
+      );
+    }
+  }
+
+  /**
+   * Backfills previously indexed orders whose orderType is null but now match a known blueprint,
+   * replaying their existing executions in nonce order without duplicating tractor_execution rows.
+   * Each matching order is processed in its own transaction with FOR UPDATE SKIP LOCKED so one bad
+   * order cannot roll back others and overlapping instances cannot block or overwrite each other.
+   */
+  static async backfillUnknownOrders(
+    meta = null,
+    pendingPublishers = null,
+    { forceRefresh = false, skipPeriodicUpdate = false } = {}
+  ) {
+    const tractorMeta = meta ?? (await AppMetaService.getTractorMeta());
+    if (!tractorMeta.lastUpdate) {
+      return { updatedOrders: 0, updatedExecutions: 0, failedOrders: 0 };
+    }
+
+    const orderPageSize = 500;
+    const unknownOrders = [];
+    let orderSkip = 0;
+    while (true) {
+      const { orders } = await TractorOrderRepository.findAllWithOptions({
+        criteriaList: [{ orderType: null }],
+        limit: orderPageSize,
+        skip: orderSkip
+      });
+      unknownOrders.push(...orders.map((m) => TractorOrderAssembler.fromModel(m)));
+      if (orders.length < orderPageSize) {
+        break;
+      }
+      orderSkip += orderPageSize;
+    }
+
+    const knownBlueprints = Object.values(TractorConstants.knownBlueprints());
+
+    let updatedOrders = 0;
+    let updatedExecutions = 0;
+    let failedOrders = 0;
+    const touchedPublishers = new Set(pendingPublishers ?? []);
+
+    for (const order of unknownOrders) {
+      try {
+        const mightMatch = knownBlueprints.some(
+          (blueprintTask) =>
+            typeof blueprintTask.decodeBlueprintData !== 'function' ||
+            Boolean(blueprintTask.decodeBlueprintData(order.data)?.calldata)
+        );
+        if (!mightMatch) {
+          continue;
+        }
+
+        const result = await AsyncContext.sequelizeTransaction(async () => {
+          const freshOrderModel = await TractorOrderRepository.findByBlueprintHash(order.blueprintHash, {
+            lock: true,
+            skipLocked: true
+          });
+          if (freshOrderModel === null) {
+            return { skippedLocked: true };
+          }
+          if (freshOrderModel?.orderType) {
+            return null;
+          }
+          const targetOrder = freshOrderModel ? TractorOrderAssembler.fromModel(freshOrderModel) : order;
+
+          let matchedBlueprint = null;
+          for (const blueprintTask of knownBlueprints) {
+            const tipAmount = await blueprintTask.tryAddRequisition(targetOrder, targetOrder.data);
+            if (tipAmount !== undefined && tipAmount !== null) {
+              targetOrder.orderType = blueprintTask.orderType;
+              targetOrder.beanTip = tipAmount;
+              await TractorService.updateOrders([targetOrder]);
+              matchedBlueprint = blueprintTask;
+              break;
+            }
+          }
+          if (!matchedBlueprint) {
+            return null;
+          }
+
+          const blueprintOrder = await matchedBlueprint.getOrder(targetOrder.blueprintHash);
+          const execPageSize = 500;
+          const executions = [];
+          let execSkip = 0;
+          while (true) {
+            const { executions: rawExecs } = await TractorExecutionRepository.findAllWithOptions({
+              criteriaList: [{ blueprintHash: targetOrder.blueprintHash }],
+              limit: execPageSize,
+              skip: execSkip
+            });
+            executions.push(...rawExecs.map((m) => TractorExecutionAssembler.fromModel(m)));
+            if (rawExecs.length < execPageSize) {
+              break;
+            }
+            execSkip += execPageSize;
+          }
+          executions.sort((a, b) => Number(a.nonce) - Number(b.nonce));
+
+          let orderUpdatedExecutions = 0;
+          const txnEventsCache = new Map();
+          for (const exec of executions) {
+            const txnEvents = await getOrSet(txnEventsCache, exec.executedTxn, async () => {
+              const receipt = await C().RPC.getTransactionReceipt(exec.executedTxn);
+              return await this._getTractorTransactionEvents(receipt);
+            });
+            const began = txnEvents.find(
+              (e) =>
+                e.name === 'TractorExecutionBegan' &&
+                e.args.blueprintHash === targetOrder.blueprintHash &&
+                Number(e.args.nonce) === Number(exec.nonce)
+            );
+            const end = txnEvents.find(
+              (e) =>
+                e.name === 'Tractor' &&
+                e.args.blueprintHash === targetOrder.blueprintHash &&
+                Number(e.args.nonce) === Number(exec.nonce)
+            );
+            if (!began || !end) {
+              throw new Error(
+                `Could not find Tractor execution bounds for ${targetOrder.blueprintHash} nonce ${exec.nonce}`
+              );
+            }
+            const innerEvents = txnEvents.filter(
+              (e) => logIndex(e.rawLog) > logIndex(began.rawLog) && logIndex(e.rawLog) < logIndex(end.rawLog)
+            );
+            const tipUsd = await matchedBlueprint.orderExecuted(blueprintOrder, exec, innerEvents);
+            if (tipUsd !== undefined && tipUsd !== null) {
+              exec.tipUsd = tipUsd;
+              await TractorService.updateExecutions([exec]);
+            }
+            orderUpdatedExecutions += 1;
+          }
+
+          if (targetOrder.cancelled) {
+            await matchedBlueprint.orderCancelled(targetOrder);
+          }
+
+          return {
+            updatedExecutions: orderUpdatedExecutions,
+            publisher: targetOrder.publisher?.toLowerCase() ?? null
+          };
+        });
+
+        if (result?.skippedLocked) {
+          failedOrders += 1;
+          Log.info(`Skipped locked unknown tractor order ${order.blueprintHash}; will retry.`);
+        } else if (result) {
+          updatedOrders += 1;
+          updatedExecutions += result.updatedExecutions;
+          if (result.publisher) {
+            touchedPublishers.add(result.publisher);
+            pendingPublishers?.add(result.publisher);
+          }
+        }
+      } catch (e) {
+        failedOrders += 1;
+        Log.info(`Failed to backfill unknown tractor order ${order.blueprintHash}:`, e);
+      }
+    }
+
+    if (!skipPeriodicUpdate && (touchedPublishers.size > 0 || forceRefresh)) {
+      const refreshed = await AsyncContext.sequelizeTransaction(async () => {
+        const locked = await this._acquireTractorAdvisoryLock({ tryOnly: true });
+        if (!locked) {
+          return false;
+        }
+        const lockedMeta = await AppMetaService.getTractorMeta();
+        const refreshBlock = lockedMeta.lastUpdate ?? tractorMeta.lastUpdate;
+        await Promise.all(
+          knownBlueprints.map((b) =>
+            b.periodicUpdate(
+              TractorService.getOrders.bind(TractorService),
+              TractorService.updateOrders.bind(TractorService),
+              refreshBlock,
+              touchedPublishers,
+              forceRefresh
+            )
+          )
+        );
+        return true;
+      });
+      if (!refreshed) {
+        if (!pendingPublishers) {
+          throw new Error('Could not acquire Tractor advisory lock for periodicUpdate; another indexer is active.');
+        }
+        Log.info('Deferred post-backfill periodicUpdate due to active indexer lock; will refresh on next update.');
+      } else {
+        pendingPublishers?.clear();
+      }
+    }
+
+    return { updatedOrders, updatedExecutions, failedOrders };
   }
 
   static async processEventsConcurrently(allEvents, eventName, handler) {
