@@ -15,6 +15,10 @@ const BlueprintConstants = require('./blueprint-constants');
 
 class TractorSowService extends Blueprint {
   static orderType = TractorOrderType.SOW;
+  static allowedBlueprintFunctions = {
+    V0: ['sowBlueprintv0', 'sowBlueprint'],
+    REFERRAL: ['sowBlueprintReferral']
+  };
   static orderModel = sequelize.models.TractorOrderSow;
   static orderAssembler = SowOrderAssembler;
   static executionModel = sequelize.models.TractorExecutionSow;
@@ -99,11 +103,15 @@ class TractorSowService extends Blueprint {
 
     // Can process in parallel by publisher
     const sowOrdersByPublisher = orders.reduce((acc, next) => {
-      (acc[next.publisher] ??= []).push(next.blueprintData);
+      const target = this.decodeBlueprintData(next.data).target;
+      (acc[next.publisher] ??= []).push({
+        order: next.blueprintData,
+        target,
+        beanTip: next.beanTip
+      });
       return acc;
     }, {});
 
-    const tractorHelpers = Contracts.get(C().SOW_V0_TRACTOR_HELPERS);
     const emptyPlan = {
       sourceTokens: [],
       stems: [],
@@ -117,19 +125,24 @@ class TractorSowService extends Blueprint {
       const existingPlans = [];
       const publisherHasMultiple = sowOrdersByPublisher[publisher].length > 1;
       await Concurrent.run(TAG, 20, async () => {
-        for (const order of sowOrdersByPublisher[publisher]) {
+        for (const { order, target, beanTip } of sowOrdersByPublisher[publisher]) {
+          const remainingSow =
+            order.totalAmountToSow > order.pintoSownCounter ? order.totalAmountToSow - order.pintoSownCounter : 0n;
+          const positiveTip = beanTip && BigInt(beanTip) > 0n ? BigInt(beanTip) : 0n;
+          const targetBeans = remainingSow > 0n ? remainingSow + positiveTip : 0n;
+
           // Gets withdraw plans for this order. Onchain call throws if the amount is zero
           try {
-            const soloPlan = await tractorHelpers.getWithdrawalPlanExcludingPlan(
-              { target: 'SuperContract', skipTransform: true, skipRetry: (e) => e.reason === 'No beans available' },
+            const { totalAvailableBeans } = await this._getWithdrawalPlan({
+              target,
               publisher,
-              order.sourceTokenIndices,
-              order.totalAmountToSow - order.pintoSownCounter,
-              order.maxGrownStalkPerBdv,
-              emptyPlan,
-              { blockTag }
-            );
-            order.amountFunded = BigInt(soloPlan.totalAvailableBeans);
+              order,
+              targetBeans,
+              excludingPlan: emptyPlan,
+              blockTag
+            });
+            const sowable = totalAvailableBeans > positiveTip ? totalAvailableBeans - positiveTip : 0n;
+            order.amountFunded = sowable > remainingSow ? remainingSow : sowable;
           } catch (e) {
             order.amountFunded = 0n;
           }
@@ -142,7 +155,8 @@ class TractorSowService extends Blueprint {
             let combinedExistingPlan = null;
             if (existingPlans.length > 0) {
               try {
-                combinedExistingPlan = await tractorHelpers.combineWithdrawalPlans(
+                const combineHelpers = this._combineHelpersForTarget(target);
+                combinedExistingPlan = await combineHelpers.combineWithdrawalPlans(
                   { target: 'SuperContract', skipTransform: true },
                   existingPlans,
                   { blockTag }
@@ -150,17 +164,19 @@ class TractorSowService extends Blueprint {
               } catch (e) {}
             }
             try {
-              const cascadePlan = await tractorHelpers.getWithdrawalPlanExcludingPlan(
-                { target: 'SuperContract', skipTransform: true, skipRetry: (e) => e.reason === 'No beans available' },
+              const { plan: cascadePlan, totalAvailableBeans } = await this._getWithdrawalPlan({
+                target,
                 publisher,
-                order.sourceTokenIndices,
-                order.totalAmountToSow - order.pintoSownCounter,
-                order.maxGrownStalkPerBdv,
-                combinedExistingPlan ?? emptyPlan,
-                { blockTag }
-              );
-              existingPlans.push(cascadePlan);
-              order.cascadeAmountFunded = BigInt(cascadePlan.totalAvailableBeans);
+                order,
+                targetBeans,
+                excludingPlan: combinedExistingPlan ?? emptyPlan,
+                blockTag
+              });
+              const sowable = totalAvailableBeans > positiveTip ? totalAvailableBeans - positiveTip : 0n;
+              order.cascadeAmountFunded = sowable > remainingSow ? remainingSow : sowable;
+              if (cascadePlan && order.cascadeAmountFunded > 0n) {
+                existingPlans.push(cascadePlan);
+              }
             } catch (e) {
               order.cascadeAmountFunded = 0n;
             }
@@ -172,6 +188,173 @@ class TractorSowService extends Blueprint {
 
     // Update sowing order data
     await this.updateOrders(orders.map((o) => o.blueprintData));
+  }
+
+  static _defaultSowFilterParams(maxGrownStalkPerBdv) {
+    return [
+      maxGrownStalkPerBdv, // maxGrownStalkPerBdv
+      -(2n ** 95n), // minStem: type(int96).min
+      false, // excludeGerminatingDeposits
+      false, // excludeBean
+      0, // lowStalkDeposits: Mode.USE
+      0n, // lowGrownStalkPerBdv
+      2n ** 95n - 1n, // maxStem: type(int96).max
+      0n // seedDifference
+    ];
+  }
+
+  static _combineHelpersForTarget(target) {
+    const c = C();
+    if (target === c.SOW_V1 || target === c.SOW_REFERRAL_V1 || target === c.SOW_REDEMPTION) {
+      return Contracts.get(c.TRACTOR_HELPERS);
+    }
+    if (target === c.SOW_REFERRAL) {
+      return Contracts.get(c.SOW_REFERRAL_TRACTOR_HELPERS);
+    }
+    return Contracts.get(c.SOW_V0_TRACTOR_HELPERS);
+  }
+
+  static _buildIncrementalRedemptionPlan(plan, excludingPlan, targetBeans) {
+    const claimedAmtByTokenStem = new Map();
+    if (excludingPlan && excludingPlan.sourceTokens?.length) {
+      for (let i = 0; i < excludingPlan.sourceTokens.length; i++) {
+        const token = excludingPlan.sourceTokens[i].toLowerCase();
+        const stems = excludingPlan.stems?.[i] ?? [];
+        const amounts = excludingPlan.amounts?.[i] ?? [];
+        for (let j = 0; j < stems.length; j++) {
+          const key = `${token}:${BigInt(stems[j]).toString()}`;
+          claimedAmtByTokenStem.set(key, (claimedAmtByTokenStem.get(key) ?? 0n) + BigInt(amounts[j]));
+        }
+      }
+    }
+
+    const sourceTokens = [];
+    const stems = [];
+    const amounts = [];
+    const availableBeans = [];
+    let totalAvailableBeans = 0n;
+
+    for (let i = 0; i < plan.sourceTokens.length && totalAvailableBeans < targetBeans; i++) {
+      const token = plan.sourceTokens[i];
+      const tokenLower = token.toLowerCase();
+      const rawAvail = BigInt(plan.availableBeans[i]);
+      const planStems = plan.stems?.[i] ?? [];
+      const planAmounts = plan.amounts?.[i] ?? [];
+
+      let rawStemSum = 0n;
+      let remStemSum = 0n;
+      const remStems = [];
+      const remAmounts = [];
+      for (let j = 0; j < planStems.length; j++) {
+        const stem = BigInt(planStems[j]);
+        const rawAmt = BigInt(planAmounts[j]);
+        rawStemSum += rawAmt;
+        const key = `${tokenLower}:${stem.toString()}`;
+        const claimedAmt = claimedAmtByTokenStem.get(key) ?? 0n;
+        if (rawAmt > claimedAmt) {
+          const remAmt = rawAmt - claimedAmt;
+          remStems.push(stem);
+          remAmounts.push(remAmt);
+          remStemSum += remAmt;
+        }
+      }
+
+      if (rawStemSum === 0n || remStemSum === 0n) {
+        continue;
+      }
+
+      const remainingTokenBeans = (rawAvail * remStemSum) / rawStemSum;
+      if (remainingTokenBeans === 0n) {
+        continue;
+      }
+
+      const needed = targetBeans - totalAvailableBeans;
+      const usedBeans = remainingTokenBeans > needed ? needed : remainingTokenBeans;
+
+      let deltaStems = remStems;
+      let deltaAmounts = remAmounts;
+      if (usedBeans < remainingTokenBeans) {
+        let amtBudget = (remStemSum * usedBeans + remainingTokenBeans - 1n) / remainingTokenBeans;
+        deltaStems = [];
+        deltaAmounts = [];
+        // SiloRedemptionHelpers selects youngest stems first and returns stems in ascending order.
+        for (let j = remStems.length - 1; j >= 0 && amtBudget > 0n; j--) {
+          const take = remAmounts[j] > amtBudget ? amtBudget : remAmounts[j];
+          deltaStems.push(remStems[j]);
+          deltaAmounts.push(take);
+          amtBudget -= take;
+        }
+        deltaStems.reverse();
+        deltaAmounts.reverse();
+      }
+
+      sourceTokens.push(token);
+      stems.push(deltaStems);
+      amounts.push(deltaAmounts);
+      availableBeans.push(usedBeans);
+      totalAvailableBeans += usedBeans;
+    }
+
+    return {
+      plan: {
+        sourceTokens,
+        stems,
+        amounts,
+        availableBeans,
+        totalAvailableBeans
+      },
+      totalAvailableBeans
+    };
+  }
+
+  static async _getWithdrawalPlan({ target, publisher, order, targetBeans, excludingPlan, blockTag }) {
+    if (targetBeans <= 0n) {
+      return { plan: null, totalAvailableBeans: 0n };
+    }
+    const c = C();
+    if (target === c.SOW_REDEMPTION) {
+      const redemptionHelpers = Contracts.get(c.SILO_REDEMPTION_HELPERS);
+      const excludedTotal = excludingPlan?.totalAvailableBeans ? BigInt(excludingPlan.totalAvailableBeans) : 0n;
+      const plan = await redemptionHelpers.getWithdrawalPlan(
+        {
+          target: 'SuperContract',
+          skipTransform: true,
+          skipRetry: (e) => e.reason === 'Redemption: no eligible inventory'
+        },
+        publisher,
+        order.sourceTokenIndices,
+        targetBeans + excludedTotal,
+        order.maxGrownStalkPerBdv,
+        { blockTag }
+      );
+      return this._buildIncrementalRedemptionPlan(plan, excludingPlan, targetBeans);
+    }
+
+    if (target === c.SOW_V1 || target === c.SOW_REFERRAL_V1 || target === c.SOW_REFERRAL) {
+      const siloHelpers = Contracts.get(target === c.SOW_REFERRAL ? c.SOW_REFERRAL_SILO_HELPERS : c.SILO_HELPERS);
+      const plan = await siloHelpers.getWithdrawalPlanExcludingPlan(
+        { target: 'SuperContract', skipTransform: true, skipRetry: (e) => e.reason === 'No beans available' },
+        publisher,
+        order.sourceTokenIndices,
+        targetBeans,
+        this._defaultSowFilterParams(order.maxGrownStalkPerBdv),
+        excludingPlan,
+        { blockTag }
+      );
+      return { plan, totalAvailableBeans: BigInt(plan.totalAvailableBeans) };
+    }
+
+    const tractorHelpers = Contracts.get(c.SOW_V0_TRACTOR_HELPERS);
+    const plan = await tractorHelpers.getWithdrawalPlanExcludingPlan(
+      { target: 'SuperContract', skipTransform: true, skipRetry: (e) => e.reason === 'No beans available' },
+      publisher,
+      order.sourceTokenIndices,
+      targetBeans,
+      order.maxGrownStalkPerBdv,
+      excludingPlan,
+      { blockTag }
+    );
+    return { plan, totalAvailableBeans: BigInt(plan.totalAvailableBeans) };
   }
 
   static async tryAddRequisition(orderDto, blueprintData) {

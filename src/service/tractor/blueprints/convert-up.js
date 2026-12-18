@@ -16,6 +16,9 @@ const BeanstalkPrice = require('../../../datasources/contracts/upgradeable/beans
 
 class TractorConvertUpService extends Blueprint {
   static orderType = TractorOrderType.CONVERT_UP;
+  static allowedBlueprintFunctions = {
+    V0: ['convertUpBlueprint']
+  };
   static orderModel = sequelize.models.TractorOrderConvertUp;
   static orderAssembler = ConvertUpOrderAssembler;
   static executionModel = sequelize.models.TractorExecutionConvertUp;
@@ -96,12 +99,15 @@ class TractorConvertUpService extends Blueprint {
 
     // Can process in parallel by publisher
     const ordersByPublisher = orders.reduce((acc, next) => {
-      (acc[next.publisher] ??= []).push(next.blueprintData);
+      const target = this.decodeBlueprintData(next.data).target;
+      (acc[next.publisher] ??= []).push({
+        order: next.blueprintData,
+        target,
+        beanTip: next.beanTip
+      });
       return acc;
     }, {});
 
-    const tractorHelpers = Contracts.get(C().CONVERT_UP_V0_TRACTOR_HELPERS);
-    const siloHelpers = Contracts.get(C().CONVERT_UP_V0_SILO_HELPERS);
     const emptyPlan = {
       sourceTokens: [],
       stems: [],
@@ -115,7 +121,12 @@ class TractorConvertUpService extends Blueprint {
       const existingPlans = [];
       const publisherHasMultiple = ordersByPublisher[publisher].length > 1;
       await Concurrent.run(TAG, 20, async () => {
-        for (const order of ordersByPublisher[publisher]) {
+        for (const { order, target, beanTip } of ordersByPublisher[publisher]) {
+          const { tractorHelpers, siloHelpers } = this._helpersForTarget(target);
+          const remainingConvert = order.beansLeftToConvert > 0n ? order.beansLeftToConvert : 0n;
+          const positiveTip = beanTip && BigInt(beanTip) > 0n ? BigInt(beanTip) : 0n;
+          const targetBeans = remainingConvert > 0n ? remainingConvert + positiveTip : 0n;
+
           const filterParams = [
             order.maxGrownStalkPerBdv, // maxGrownStalkPerBdv
             -(2n ** 95n), // minStem
@@ -129,16 +140,22 @@ class TractorConvertUpService extends Blueprint {
 
           // Gets withdraw plans for this order. Onchain call throws if the amount is zero
           try {
-            const soloPlan = await siloHelpers.getWithdrawalPlanExcludingPlan(
-              { target: 'SuperContract', skipTransform: true, skipRetry: (e) => e.reason === 'No beans available' },
-              publisher,
-              order.sourceTokenIndices,
-              order.beansLeftToConvert,
-              filterParams,
-              emptyPlan,
-              { blockTag }
-            );
-            order.amountFunded = BigInt(soloPlan.totalAvailableBeans);
+            if (targetBeans <= 0n) {
+              order.amountFunded = 0n;
+            } else {
+              const soloPlan = await siloHelpers.getWithdrawalPlanExcludingPlan(
+                { target: 'SuperContract', skipTransform: true, skipRetry: (e) => e.reason === 'No beans available' },
+                publisher,
+                order.sourceTokenIndices,
+                targetBeans,
+                filterParams,
+                emptyPlan,
+                { blockTag }
+              );
+              const available = BigInt(soloPlan.totalAvailableBeans);
+              const convertible = available > positiveTip ? available - positiveTip : 0n;
+              order.amountFunded = convertible > remainingConvert ? remainingConvert : convertible;
+            }
           } catch (e) {
             order.amountFunded = 0n;
           }
@@ -159,17 +176,25 @@ class TractorConvertUpService extends Blueprint {
               } catch (e) {}
             }
             try {
-              const cascadePlan = await siloHelpers.getWithdrawalPlanExcludingPlan(
-                { target: 'SuperContract', skipTransform: true, skipRetry: (e) => e.reason === 'No beans available' },
-                publisher,
-                order.sourceTokenIndices,
-                order.beansLeftToConvert,
-                filterParams,
-                combinedExistingPlan ?? emptyPlan,
-                { blockTag }
-              );
-              existingPlans.push(cascadePlan);
-              order.cascadeAmountFunded = BigInt(cascadePlan.totalAvailableBeans);
+              if (targetBeans <= 0n) {
+                order.cascadeAmountFunded = 0n;
+              } else {
+                const cascadePlan = await siloHelpers.getWithdrawalPlanExcludingPlan(
+                  { target: 'SuperContract', skipTransform: true, skipRetry: (e) => e.reason === 'No beans available' },
+                  publisher,
+                  order.sourceTokenIndices,
+                  targetBeans,
+                  filterParams,
+                  combinedExistingPlan ?? emptyPlan,
+                  { blockTag }
+                );
+                const available = BigInt(cascadePlan.totalAvailableBeans);
+                const convertible = available > positiveTip ? available - positiveTip : 0n;
+                order.cascadeAmountFunded = convertible > remainingConvert ? remainingConvert : convertible;
+                if (order.cascadeAmountFunded > 0n) {
+                  existingPlans.push(cascadePlan);
+                }
+              }
             } catch (e) {
               order.cascadeAmountFunded = 0n;
             }
@@ -179,8 +204,22 @@ class TractorConvertUpService extends Blueprint {
     }
     await Concurrent.allSettled(TAG);
 
-    // Update sowing order data
+    // Update convert up order data
     await this.updateOrders(orders.map((o) => o.blueprintData));
+  }
+
+  static _helpersForTarget(target) {
+    const c = C();
+    if (target === c.CONVERT_UP_V1) {
+      return {
+        tractorHelpers: Contracts.get(c.TRACTOR_HELPERS),
+        siloHelpers: Contracts.get(c.SILO_HELPERS)
+      };
+    }
+    return {
+      tractorHelpers: Contracts.get(c.CONVERT_UP_V0_TRACTOR_HELPERS),
+      siloHelpers: Contracts.get(c.CONVERT_UP_V0_SILO_HELPERS)
+    };
   }
 
   static async tryAddRequisition(orderDto, blueprintData) {

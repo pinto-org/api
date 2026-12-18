@@ -9,6 +9,8 @@ const wrappedDepositAbi = require('../../datasources/abi/WrappedDepositERC20.jso
 const wellAbi = require('../../datasources/abi/basin/Well.json');
 const wellFunctionAbi = require('../../datasources/abi/basin/WellFunction.json');
 const sowBlueprintV0Abi = require('../../datasources/abi/tractor/sow/v0/SowBlueprintV0.json');
+const sowBlueprintAbi = require('../../datasources/abi/tractor/sow/v1/SowBlueprint.json');
+const siloRedemptionHelpersAbi = require('../../datasources/abi/tractor/sow/v1/SiloRedemptionHelpers.json');
 const sowV0TractorHelpersAbi = require('../../datasources/abi/tractor/sow/v0/TractorHelpers.json');
 const sowReferralAbi = require('../../datasources/abi/tractor/sow/referral/SowBlueprintReferral.json');
 const convertUpBlueprintV0Abi = require('../../datasources/abi/tractor/convert-up/v0/ConvertUpBlueprintV0.json');
@@ -41,7 +43,14 @@ const contracts = {
   SOW_REFERRAL_SILO_HELPERS: ['0xE145082A7C5EDd1767f8148A6c29a17488d1eb31', null, convertUpSiloHelpersAbi],
   CONVERT_UP_V0: ['0x5167Ae1fF37bE08D9cc9188C7e64DB228B6F06ca', null, convertUpBlueprintV0Abi],
   CONVERT_UP_V0_TRACTOR_HELPERS: ['0xBCa2F299602c2a43850c8b2FD19D5275D0F388b6', null, convertUpTractorHelpersAbi],
-  CONVERT_UP_V0_SILO_HELPERS: ['0xE145082A7C5EDd1767f8148A6c29a17488d1eb31', null, convertUpSiloHelpersAbi]
+  CONVERT_UP_V0_SILO_HELPERS: ['0xE145082A7C5EDd1767f8148A6c29a17488d1eb31', null, convertUpSiloHelpersAbi],
+  SOW_V1: ['0xeaa2412af3e79ab1f26d0d633755ba975292d7d9', null, sowBlueprintAbi],
+  SOW_REDEMPTION: ['0x0d2738867b08102b5dc1a3c4c29e7a9dcfd1576d', null, sowBlueprintAbi],
+  SOW_REFERRAL_V1: ['0x714edc3051be4e7533799b1e735f634583dc3c3d', null, sowReferralAbi],
+  CONVERT_UP_V1: ['0x189b68ec3490611d1820476bbd96a25fb8966dce', null, convertUpBlueprintV0Abi],
+  TRACTOR_HELPERS: ['0xfcddc8ec247b966a7c10fee6ef11954524722f2f', null, convertUpTractorHelpersAbi],
+  SILO_HELPERS: ['0x322bd3691aec935c176c6c9dd308e0391422f60d', null, convertUpSiloHelpersAbi],
+  SILO_REDEMPTION_HELPERS: ['0x7730f69e5646a66a1fa2aed219b5ebb628112256', null, siloRedemptionHelpersAbi]
 };
 
 // Extract values from the above contracts

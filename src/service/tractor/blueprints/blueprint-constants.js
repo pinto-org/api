@@ -1,18 +1,39 @@
 const { C } = require('../../../constants/runtime-constants');
 
-const BLUEPRINT_VERSIONS_MAP = {
-  SOW: {
-    [C().SOW_V0]: 'V0',
-    [C().SOW_REFERRAL]: 'REFERRAL'
-  },
-  CONVERT_UP: {
-    [C().CONVERT_UP_V0]: 'V0'
-  }
-};
-
 class BlueprintConstants {
+  static blueprintVersionsMap() {
+    const c = C();
+    const map = { SOW: {}, CONVERT_UP: {} };
+    if (c.SOW_V0) map.SOW[c.SOW_V0] = 'V0';
+    if (c.SOW_V1) map.SOW[c.SOW_V1] = 'V0';
+    if (c.SOW_REDEMPTION) map.SOW[c.SOW_REDEMPTION] = 'V0';
+    if (c.SOW_REFERRAL) map.SOW[c.SOW_REFERRAL] = 'REFERRAL';
+    if (c.SOW_REFERRAL_V1) map.SOW[c.SOW_REFERRAL_V1] = 'REFERRAL';
+    if (c.CONVERT_UP_V0) map.CONVERT_UP[c.CONVERT_UP_V0] = 'V0';
+    if (c.CONVERT_UP_V1) map.CONVERT_UP[c.CONVERT_UP_V1] = 'V0';
+    return map;
+  }
+
   static blueprintVersion(orderType, blueprintAddress) {
-    return BLUEPRINT_VERSIONS_MAP[orderType][blueprintAddress];
+    if (!blueprintAddress) {
+      return undefined;
+    }
+    return this.blueprintVersionsMap()[orderType]?.[blueprintAddress.toLowerCase()];
+  }
+
+  static allBlueprintMatches(blueprintAddress) {
+    if (!blueprintAddress) {
+      return [];
+    }
+    const addr = blueprintAddress.toLowerCase();
+    const map = this.blueprintVersionsMap();
+    const results = [];
+    for (const [orderType, versions] of Object.entries(map)) {
+      if (versions[addr]) {
+        results.push({ orderType, version: versions[addr] });
+      }
+    }
+    return results;
   }
 
   static tokenIndexMap() {

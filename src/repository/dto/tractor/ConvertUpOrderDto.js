@@ -66,12 +66,17 @@ class ConvertUpOrderDto {
   async updateFieldsUponExecution(executionEvents) {
     // There can be potentially multiple Convert events (for different tokens)
     const convertEvts = executionEvents.filter((e) => e.name === 'Convert');
-    this.beansLeftToConvert =
-      this.beansLeftToConvert - convertEvts.reduce((acc, next) => acc + BigInt(next.args.toAmount), 0n);
+    const completeEvt = executionEvents.find((e) => e.name === 'ConvertUpOrderComplete');
+    const converted = convertEvts.reduce((acc, next) => acc + BigInt(next.args.toAmount), 0n);
+    if (completeEvt && completeEvt.args?.beansUnfulfilled !== undefined) {
+      this.beansLeftToConvert = BigInt(completeEvt.args.beansUnfulfilled);
+    } else {
+      this.beansLeftToConvert = this.beansLeftToConvert > converted ? this.beansLeftToConvert - converted : 0n;
+    }
     this.lastExecutedTimestamp = new Date((await C().RPC.getBlock(convertEvts[0].rawLog.blockNumber)).timestamp * 1000);
-    this.orderComplete = !!executionEvents.find((e) => e.name === 'ConvertUpOrderComplete');
+    this.orderComplete = !!completeEvt;
     if (this.orderComplete) {
-      // Funding amounts could remain nonzero if there is capacity under the minimum amount to sow.
+      // Funding amounts could remain nonzero if there is capacity under the minimum amount to convert.
       this.amountFunded = 0n;
       this.cascadeAmountFunded = 0n;
     }

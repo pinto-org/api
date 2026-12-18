@@ -83,7 +83,10 @@ class BlueprintService {
    * Decodes blueprint-specific data if it matches a known blueprint version
    */
   static decodeBlueprintData(blueprintData) {
-    const unknown = { version: 'UNKNOWN', calldata: null };
+    const unknown = { version: 'UNKNOWN', target: null, calldata: null };
+    if (!blueprintData || typeof blueprintData !== 'string') {
+      return unknown;
+    }
 
     const iBeanstalk = Interfaces.getBeanstalk();
     const advFarm = Interfaces.safeParseTxn(iBeanstalk, blueprintData);
@@ -91,25 +94,67 @@ class BlueprintService {
       return unknown;
     }
 
+    const allowedByType = {
+      SOW: {
+        V0: ['sowBlueprintv0', 'sowBlueprint'],
+        REFERRAL: ['sowBlueprintReferral']
+      },
+      CONVERT_UP: {
+        V0: ['convertUpBlueprint']
+      }
+    };
+
+    const matches = [];
     for (const advFarmData of advFarm.args.data) {
       const advFarmCall = Interfaces.safeParseTxn(iBeanstalk, advFarmData.callData);
-      if (advFarmCall.name !== 'advancedPipe') {
-        return unknown;
+      if (!advFarmCall) {
+        continue;
       }
 
-      for (const pipeCall of advFarmCall.args.pipes) {
-        const blueprintVersion = BlueprintConstants.blueprintVersion(this.orderType, pipeCall.target.toLowerCase());
-        if (!blueprintVersion) {
-          return unknown;
+      let pipeCalls = [];
+      if (advFarmCall.name === 'advancedPipe' || advFarmCall.name === 'multiPipe') {
+        pipeCalls = advFarmCall.args.pipes ?? [];
+      } else if (advFarmCall.name === 'pipe' || advFarmCall.name === 'etherPipe') {
+        pipeCalls = advFarmCall.args.p ? [advFarmCall.args.p] : [];
+      } else {
+        continue;
+      }
+
+      for (const pipeCall of pipeCalls) {
+        const target = pipeCall.target.toLowerCase();
+        const candidates = BlueprintConstants.allBlueprintMatches(target);
+        if (candidates.length === 0) {
+          continue;
         }
 
-        const iBlueprint = Interfaces.get(pipeCall.target.toLowerCase());
-        return {
-          version: blueprintVersion,
-          calldata: Interfaces.safeParseTxn(iBlueprint, pipeCall.callData)
-        };
+        const iBlueprint = Interfaces.get(target);
+        const calldata = Interfaces.safeParseTxn(iBlueprint, pipeCall.callData ?? pipeCall.data);
+        if (!calldata) {
+          continue;
+        }
+
+        for (const { orderType, version } of candidates) {
+          const allowed =
+            orderType === this.orderType
+              ? this.allowedBlueprintFunctions?.[version] ?? allowedByType[orderType]?.[version]
+              : allowedByType[orderType]?.[version];
+          if (allowed && !allowed.includes(calldata.name)) {
+            continue;
+          }
+          matches.push({
+            orderType,
+            version,
+            target,
+            calldata
+          });
+        }
       }
     }
+    if (matches.length !== 1 || matches[0].orderType !== this.orderType) {
+      return unknown;
+    }
+    const { version, target, calldata } = matches[0];
+    return { version, target, calldata };
   }
 
   /**
@@ -129,7 +174,7 @@ class BlueprintService {
 
     // Return amount of tip paid in usd
     const operatorReward = innerEvents.find((e) => e.name === 'OperatorReward');
-    if (operatorReward.args.token.toLowerCase() === C().BEAN) {
+    if (operatorReward && operatorReward.args.token.toLowerCase() === C().BEAN) {
       const beanPrice = await PriceService.getBeanPrice({ blockNumber: operatorReward.rawLog.blockNumber });
       const tipUsd = fromBigInt(BigInt(operatorReward.args.amount), 6) * beanPrice.usdPrice;
       return tipUsd;

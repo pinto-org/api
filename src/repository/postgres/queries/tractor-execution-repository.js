@@ -33,6 +33,16 @@ class TractorExecutionRepository {
     return { executions, total: count };
   }
 
+  static async findByBlueprintHashAndNonce(blueprintHash, nonce) {
+    if (typeof sequelize.models.TractorExecution?.findOne !== 'function') {
+      return null;
+    }
+    return await sequelize.models.TractorExecution.findOne({
+      where: { blueprintHash, nonce },
+      transaction: AsyncContext.getOrUndef('transaction')
+    });
+  }
+
   static async getOrdersStats(blueprintHashes) {
     const stats = await sequelize.models.TractorExecution.findAll({
       attributes: [

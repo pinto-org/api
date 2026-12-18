@@ -6,6 +6,9 @@ const FilterLogs = require('../../datasources/events/filter-logs');
 const { logIndex } = require('../../datasources/rpc-discrepancies');
 const TractorExecutionDto = require('../../repository/dto/tractor/TractorExecutionDto');
 const TractorOrderDto = require('../../repository/dto/tractor/TractorOrderDto');
+const TractorExecutionAssembler = require('../../repository/postgres/models/assemblers/tractor/tractor-execution-assembler');
+const TractorExecutionRepository = require('../../repository/postgres/queries/tractor-execution-repository');
+const TractorOrderRepository = require('../../repository/postgres/queries/tractor-order-repository');
 const AppMetaService = require('../../service/meta-service');
 const PriceService = require('../../service/price-service');
 const SnapshotConvertUpService = require('../../service/tractor/snapshots/snapshot-convert-up-service');
@@ -98,9 +101,25 @@ class TractorTask extends IndexingTask {
 
     // Event processing can occur in parallel, but ensure all requisitions are created first
     await AsyncContext.sequelizeTransaction(async () => {
-      await this.processEventsConcurrently(events, 'PublishRequisition', this.handlePublishRequsition.bind(this));
-      await this.processEventsConcurrently(events, 'CancelBlueprint', this.handleCancelBlueprint.bind(this));
+      await this.processEventsConcurrently(events, 'PublishRequisition', async (event) => {
+        await this.handlePublishRequsition(event);
+        const publisher = event.args?.requisition?.blueprint?.publisher;
+        if (publisher) {
+          siloUpdateAccounts.add(publisher.toLowerCase());
+        }
+      });
+      await this.processEventsConcurrently(events, 'CancelBlueprint', async (event) => {
+        const cancelledOrder = await this.handleCancelBlueprint(event);
+        if (cancelledOrder?.publisher) {
+          siloUpdateAccounts.add(cancelledOrder.publisher.toLowerCase());
+        }
+      });
       await this.processEventsConcurrently(events, 'Tractor', this.handleTractor.bind(this));
+      for (const event of events) {
+        if (event.name === 'Tractor' && event.args?.publisher) {
+          siloUpdateAccounts.add(event.args.publisher.toLowerCase());
+        }
+      }
 
       // Run periodicUpdate on specialized blueprint modules
       await Promise.all(
@@ -129,22 +148,31 @@ class TractorTask extends IndexingTask {
   }
 
   static async handlePublishRequsition(event) {
+    const existingOrder =
+      event.args?.requisition?.blueprintHash && typeof TractorOrderRepository.findByBlueprintHash === 'function'
+        ? await TractorOrderRepository.findByBlueprintHash(event.args.requisition.blueprintHash)
+        : null;
+    if (existingOrder?.orderType) {
+      return;
+    }
+
     const dto = await TractorOrderDto.fromRequisitionEvt(event);
     const [inserted] = await TractorService.updateOrders([dto]);
 
     // Additional processing if this requisition corresponds to a known blueprint
     for (const blueprintTask of Object.values(TractorConstants.knownBlueprints())) {
       const tipAmount = await blueprintTask.tryAddRequisition(inserted, event.args.requisition.blueprint.data);
-      if (tipAmount) {
+      if (tipAmount !== undefined && tipAmount !== null) {
         inserted.orderType = blueprintTask.orderType;
         inserted.beanTip = tipAmount;
         await TractorService.updateOrders([inserted]);
+        break;
       }
     }
   }
 
   static async handleCancelBlueprint(event) {
-    await TractorService.cancelOrder(event.args.blueprintHash);
+    return await TractorService.cancelOrder(event.args.blueprintHash);
   }
 
   static shouldForceUpdateAll(updateBlock, nextSunriseEvent) {
@@ -162,13 +190,20 @@ class TractorTask extends IndexingTask {
   }
 
   static _tractorEventContracts() {
-    return [
-      Contracts.getBeanstalk(),
-      Contracts.get(C().SOW_V0),
-      Contracts.get(C().SOW_V0_TRACTOR_HELPERS),
-      Contracts.get(C().CONVERT_UP_V0),
-      Contracts.get(C().CONVERT_UP_V0_TRACTOR_HELPERS)
-    ];
+    const c = C();
+    const addresses = [
+      c.SOW_V0,
+      c.SOW_V0_TRACTOR_HELPERS,
+      c.SOW_REFERRAL,
+      c.CONVERT_UP_V0,
+      c.CONVERT_UP_V0_TRACTOR_HELPERS,
+      c.SOW_V1,
+      c.SOW_REDEMPTION,
+      c.SOW_REFERRAL_V1,
+      c.CONVERT_UP_V1,
+      c.TRACTOR_HELPERS
+    ].filter(Boolean);
+    return [Contracts.getBeanstalk(), ...addresses.map((addr) => Contracts.get(addr))];
   }
 
   static async _getTractorTransactionEvents(receipt) {
@@ -211,20 +246,165 @@ class TractorTask extends IndexingTask {
       gasUsed,
       ethPriceUsd: ethPriceUsd.usdPrice
     });
+    const existingExec = await TractorExecutionRepository.findByBlueprintHashAndNonce(
+      event.args.blueprintHash,
+      Number(event.args.nonce)
+    );
+    if (existingExec) {
+      dto.id = existingExec.id;
+      if (existingExec.tipUsd !== undefined && existingExec.tipUsd !== null) {
+        dto.tipUsd = existingExec.tipUsd;
+      }
+    }
     const [inserted] = await TractorService.updateExecutions([dto]);
 
     // Additional processing if this execution corresponds to a known blueprint
     if (order.orderType) {
       const blueprintTask = TractorConstants.knownBlueprints()[order.orderType];
+      const alreadyIndexed =
+        existingExec &&
+        inserted.id !== undefined &&
+        (await blueprintTask.getExecutions({ id: inserted.id })).length > 0;
+      if (alreadyIndexed) {
+        return;
+      }
       const innerEvents = txnEvents.filter(
         (e) => logIndex(e.rawLog) > logIndex(began.rawLog) && logIndex(e.rawLog) < logIndex(event.rawLog)
       );
       const tipUsd = await blueprintTask.orderExecuted(order.blueprintData, inserted, innerEvents);
-      if (tipUsd) {
+      if (tipUsd !== undefined && tipUsd !== null) {
         inserted.tipUsd = tipUsd;
         await TractorService.updateExecutions([inserted]);
       }
     }
+  }
+
+  /**
+   * Backfills previously indexed orders whose orderType is null but now match a known blueprint,
+   * replaying their existing executions in nonce order without duplicating tractor_execution rows.
+   */
+  static async backfillUnknownOrders() {
+    const meta = await AppMetaService.getTractorMeta();
+    if (!meta.lastUpdate) {
+      return { updatedOrders: 0, updatedExecutions: 0 };
+    }
+
+    let updatedOrders = 0;
+    let updatedExecutions = 0;
+
+    await AsyncContext.sequelizeTransaction(async () => {
+      const orderPageSize = 500;
+      const unknownOrders = [];
+      let orderSkip = 0;
+      while (true) {
+        const { orders } = await TractorService.getOrders({
+          orderType: 'UNKNOWN',
+          limit: orderPageSize,
+          skip: orderSkip
+        });
+        unknownOrders.push(...orders);
+        if (orders.length < orderPageSize) {
+          break;
+        }
+        orderSkip += orderPageSize;
+      }
+
+      const touchedPublishers = new Set();
+
+      for (const order of unknownOrders) {
+        let matchedBlueprint = null;
+        for (const blueprintTask of Object.values(TractorConstants.knownBlueprints())) {
+          const tipAmount = await blueprintTask.tryAddRequisition(order, order.data);
+          if (tipAmount !== undefined && tipAmount !== null) {
+            order.orderType = blueprintTask.orderType;
+            order.beanTip = tipAmount;
+            await TractorService.updateOrders([order]);
+            matchedBlueprint = blueprintTask;
+            updatedOrders += 1;
+            if (order.publisher) {
+              touchedPublishers.add(order.publisher.toLowerCase());
+            }
+            break;
+          }
+        }
+        if (!matchedBlueprint) {
+          continue;
+        }
+
+        const blueprintOrder = await matchedBlueprint.getOrder(order.blueprintHash);
+        const execPageSize = 500;
+        const executions = [];
+        let execSkip = 0;
+        while (true) {
+          const { executions: rawExecs } = await TractorExecutionRepository.findAllWithOptions({
+            criteriaList: [{ blueprintHash: order.blueprintHash }],
+            limit: execPageSize,
+            skip: execSkip
+          });
+          executions.push(...rawExecs.map((m) => TractorExecutionAssembler.fromModel(m)));
+          if (rawExecs.length < execPageSize) {
+            break;
+          }
+          execSkip += execPageSize;
+        }
+        executions.sort((a, b) => Number(a.nonce) - Number(b.nonce));
+
+        for (const exec of executions) {
+          const existingBlueprintExecs = await matchedBlueprint.getExecutions({ id: exec.id });
+          if (existingBlueprintExecs.length > 0) {
+            continue;
+          }
+          const receipt = await C().RPC.getTransactionReceipt(exec.executedTxn);
+          const txnEvents = await this._getTractorTransactionEvents(receipt);
+          const began = txnEvents.find(
+            (e) =>
+              e.name === 'TractorExecutionBegan' &&
+              e.args.blueprintHash === order.blueprintHash &&
+              Number(e.args.nonce) === Number(exec.nonce)
+          );
+          const end = txnEvents.find(
+            (e) =>
+              e.name === 'Tractor' &&
+              e.args.blueprintHash === order.blueprintHash &&
+              Number(e.args.nonce) === Number(exec.nonce)
+          );
+          if (!began || !end) {
+            throw new Error(
+              `Could not find Tractor execution bounds for ${order.blueprintHash} nonce ${exec.nonce}`
+            );
+          }
+          const innerEvents = txnEvents.filter(
+            (e) => logIndex(e.rawLog) > logIndex(began.rawLog) && logIndex(e.rawLog) < logIndex(end.rawLog)
+          );
+          const tipUsd = await matchedBlueprint.orderExecuted(blueprintOrder, exec, innerEvents);
+          if (tipUsd !== undefined && tipUsd !== null) {
+            exec.tipUsd = tipUsd;
+            await TractorService.updateExecutions([exec]);
+          }
+          updatedExecutions += 1;
+        }
+
+        if (order.cancelled) {
+          await matchedBlueprint.orderCancelled(order);
+        }
+      }
+
+      if (touchedPublishers.size > 0) {
+        await Promise.all(
+          Object.values(TractorConstants.knownBlueprints()).map((b) =>
+            b.periodicUpdate(
+              TractorService.getOrders.bind(TractorService),
+              TractorService.updateOrders.bind(TractorService),
+              meta.lastUpdate,
+              touchedPublishers,
+              false
+            )
+          )
+        );
+      }
+    });
+
+    return { updatedOrders, updatedExecutions };
   }
 
   static async processEventsConcurrently(allEvents, eventName, handler) {
