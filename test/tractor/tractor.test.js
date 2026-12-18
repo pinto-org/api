@@ -16,16 +16,23 @@ const PriceService = require('../../src/service/price-service');
 const TractorSowService = require('../../src/service/tractor/blueprints/sow');
 const SnapshotSowService = require('../../src/service/tractor/snapshots/snapshot-sow-service');
 const TractorService = require('../../src/service/tractor/tractor-service');
+const Discord = require('../../src/utils/discord');
 
 describe('TractorTask', () => {
   beforeEach(() => {
     jest.restoreAllMocks();
+    TractorTask._unknownOrderBackfillDone = false;
+    TractorTask._unknownOrderBackfillAttempts = 0;
+    TractorTask._pendingBackfillPublishers = new Set();
+    TractorTask._isCaughtUp = false;
+    delete Discord.sendWebhookMessage;
   });
 
   test('Does nothing if uninitialized', async () => {
     jest.spyOn(AppMetaService, 'getTractorMeta').mockResolvedValue({
       lastUpdate: null
     });
+    const backfillSpy = jest.spyOn(TractorTask, 'backfillUnknownOrders');
     const filterLogSpy = jest.spyOn(FilterLogs, 'getBeanstalkEvents');
     const snapshotSpy = jest.spyOn(SnapshotSowService, 'nextSnapshotBlock');
     const taskRangeSpy = jest.spyOn(TaskRangeUtil, 'getUpdateInfo');
@@ -33,12 +40,15 @@ describe('TractorTask', () => {
     const retval = await TractorTask.update();
 
     expect(retval).toBe(false);
+    expect(backfillSpy).not.toHaveBeenCalled();
+    expect(TractorTask._unknownOrderBackfillDone).toBe(false);
     expect(filterLogSpy).not.toHaveBeenCalled();
     expect(snapshotSpy).not.toHaveBeenCalled();
     expect(taskRangeSpy).not.toHaveBeenCalled();
   });
 
   describe('Initialized', () => {
+    let backfillSpy;
     let requisitionSpy;
     let cancelSpy;
     let tractorSpy;
@@ -48,6 +58,9 @@ describe('TractorTask', () => {
       jest.spyOn(AppMetaService, 'getTractorMeta').mockResolvedValue({
         lastUpdate: 10
       });
+      backfillSpy = jest
+        .spyOn(TractorTask, 'backfillUnknownOrders')
+        .mockResolvedValue({ updatedOrders: 0, updatedExecutions: 0, failedOrders: 0 });
       jest.spyOn(SnapshotSowService, 'nextSnapshotBlock').mockReturnValue(4000);
       jest.spyOn(TaskRangeUtil, 'getUpdateInfo').mockResolvedValue({
         isInitialized: true,
@@ -147,6 +160,9 @@ describe('TractorTask', () => {
     test('Includes newly published and cancelled order publishers in periodicUpdate siloUpdateAccounts', async () => {
       jest.restoreAllMocks();
       jest.spyOn(AppMetaService, 'getTractorMeta').mockResolvedValue({ lastUpdate: 10 });
+      jest
+        .spyOn(TractorTask, 'backfillUnknownOrders')
+        .mockResolvedValue({ updatedOrders: 0, updatedExecutions: 0, failedOrders: 0 });
       jest.spyOn(SnapshotSowService, 'nextSnapshotBlock').mockReturnValue(4000);
       jest.spyOn(SnapshotSowService, 'takeSnapshot').mockImplementation(() => {});
       jest.spyOn(TaskRangeUtil, 'getUpdateInfo').mockResolvedValue({
@@ -185,6 +201,79 @@ describe('TractorTask', () => {
         new Set(['0xaaaa', '0xbbbb']),
         false
       );
+    });
+
+    test('Runs unknown-order backfill once on first update and skips on subsequent updates', async () => {
+      jest.spyOn(TractorConstants, 'knownBlueprints').mockReturnValue({});
+      jest
+        .spyOn(FilterLogs, 'getBeanstalkEvents')
+        .mockReset()
+        .mockResolvedValue([]);
+
+      await TractorTask.update();
+      await TractorTask.update();
+
+      expect(backfillSpy).toHaveBeenCalledTimes(1);
+      expect(backfillSpy).toHaveBeenCalledWith({ lastUpdate: 10 }, TractorTask._pendingBackfillPublishers, {
+        skipPeriodicUpdate: true
+      });
+      expect(TractorTask._unknownOrderBackfillDone).toBe(true);
+    });
+
+    test('Runs unknown-order backfill even when already caught up with no new blocks and marks task caught up', async () => {
+      jest.spyOn(TaskRangeUtil, 'getUpdateInfo').mockResolvedValue({
+        isInitialized: true,
+        lastUpdate: 4000,
+        updateBlock: 4000,
+        isCaughtUp: true,
+        meta: null
+      });
+
+      const retval = await TractorTask.update();
+
+      expect(retval).toBe(false);
+      expect(TractorTask.isCaughtUp()).toBe(true);
+      expect(backfillSpy).toHaveBeenCalledTimes(1);
+      expect(backfillSpy).toHaveBeenCalledWith({ lastUpdate: 10 }, TractorTask._pendingBackfillPublishers, {
+        skipPeriodicUpdate: true
+      });
+      expect(TractorTask._unknownOrderBackfillDone).toBe(true);
+    });
+
+    test('Continues live indexing when backfill fails even if Discord alert hangs, and stops retrying after max attempts', async () => {
+      jest.spyOn(TractorConstants, 'knownBlueprints').mockReturnValue({});
+      jest.spyOn(FilterLogs, 'getBeanstalkEvents').mockReset().mockResolvedValue([]);
+      Discord.sendWebhookMessage = jest.fn(() => new Promise(() => {})); // Never settles
+      backfillSpy.mockRejectedValue(new Error('persistent backfill error'));
+
+      for (let i = 0; i < 4; i++) {
+        const retval = await TractorTask.update();
+        expect(retval).toBe(0);
+      }
+
+      expect(metaSpy).toHaveBeenCalledTimes(4);
+      expect(backfillSpy).toHaveBeenCalledTimes(3);
+      expect(Discord.sendWebhookMessage).toHaveBeenCalledTimes(3);
+      expect(TractorTask._unknownOrderBackfillDone).toBe(true);
+    });
+
+    test('Retries backfill on next update when partial order failures occur and marks done once clean', async () => {
+      jest.spyOn(TractorConstants, 'knownBlueprints').mockReturnValue({});
+      jest.spyOn(FilterLogs, 'getBeanstalkEvents').mockReset().mockResolvedValue([]);
+      backfillSpy
+        .mockResolvedValueOnce({ updatedOrders: 2, updatedExecutions: 3, failedOrders: 1 })
+        .mockResolvedValueOnce({ updatedOrders: 1, updatedExecutions: 1, failedOrders: 0 });
+
+      await TractorTask.update();
+      expect(TractorTask._unknownOrderBackfillDone).toBe(false);
+      expect(metaSpy).toHaveBeenCalledTimes(1);
+
+      await TractorTask.update();
+      expect(TractorTask._unknownOrderBackfillDone).toBe(true);
+      expect(backfillSpy).toHaveBeenCalledTimes(2);
+
+      await TractorTask.update();
+      expect(backfillSpy).toHaveBeenCalledTimes(2);
     });
   });
 
@@ -461,17 +550,30 @@ describe('TractorTask', () => {
   });
 
   describe('backfillUnknownOrders', () => {
+    const makeOrderRow = (overrides = {}) => ({
+      blueprintHash: '0xhash1',
+      orderType: null,
+      publisher: '0xPub1',
+      data: 'raw-data',
+      operatorPasteInstrs: '',
+      maxNonce: 10n,
+      startTime: new Date(0),
+      endTime: new Date(0),
+      signature: '0xsig',
+      publishedTimestamp: new Date(0),
+      publishedBlock: 71800000,
+      beanTip: null,
+      cancelled: false,
+      lastExecutableSeason: null,
+      ...overrides
+    });
+
     test('Backfills previously unknown orders and replays existing executions in nonce order without duplicating', async () => {
-      jest.spyOn(AppMetaService, 'getTractorMeta').mockResolvedValue({ lastUpdate: 71900000 });
-      const unknownOrder = {
-        blueprintHash: '0xhash1',
-        orderType: null,
-        publisher: '0xPub1',
-        data: 'raw-data',
-        cancelled: false
-      };
-      jest.spyOn(TractorService, 'getOrders').mockResolvedValue({ orders: [unknownOrder] });
-      const updateOrdersSpy = jest.spyOn(TractorService, 'updateOrders').mockResolvedValue([unknownOrder]);
+      const getMetaSpy = jest.spyOn(AppMetaService, 'getTractorMeta').mockResolvedValue({ lastUpdate: 71900005 });
+      const unknownOrderRow = makeOrderRow();
+      jest.spyOn(TractorOrderRepository, 'findAllWithOptions').mockResolvedValue({ orders: [unknownOrderRow], total: 1 });
+      const lockSpy = jest.spyOn(TractorOrderRepository, 'findByBlueprintHash').mockResolvedValue(unknownOrderRow);
+      const updateOrdersSpy = jest.spyOn(TractorService, 'updateOrders').mockResolvedValue([unknownOrderRow]);
       const exec1 = { id: 10, blueprintHash: '0xhash1', nonce: 1n, executedTxn: '0xtx1' };
       const exec0 = { id: 9, blueprintHash: '0xhash1', nonce: 0n, executedTxn: '0xtx0' };
       jest
@@ -493,6 +595,7 @@ describe('TractorTask', () => {
       const replayNonces = [];
       const mockBlueprint = {
         orderType: 'SOW',
+        decodeBlueprintData: jest.fn().mockReturnValue({ version: 'V0', target: '0x1', calldata: {} }),
         tryAddRequisition: jest.fn().mockResolvedValue(6000000n),
         getOrder: jest.fn().mockResolvedValue({ blueprintHash: '0xhash1' }),
         getExecutions: jest.fn().mockResolvedValue([]),
@@ -505,20 +608,311 @@ describe('TractorTask', () => {
       };
       jest.spyOn(TractorConstants, 'knownBlueprints').mockReturnValue({ SOW: mockBlueprint });
 
-      const result = await TractorTask.backfillUnknownOrders();
+      const result = await TractorTask.backfillUnknownOrders({ lastUpdate: 71900000 });
 
-      expect(result).toEqual({ updatedOrders: 1, updatedExecutions: 2 });
+      expect(getMetaSpy).toHaveBeenCalledTimes(1);
+      expect(lockSpy).toHaveBeenCalledWith('0xhash1', { lock: true, skipLocked: true });
+      expect(result).toEqual({ updatedOrders: 1, updatedExecutions: 2, failedOrders: 0 });
       expect(replayNonces).toEqual([0, 1]);
       expect(updateOrdersSpy).toHaveBeenCalledWith([
         expect.objectContaining({ blueprintHash: '0xhash1', orderType: 'SOW', beanTip: 6000000n })
       ]);
       expect(updateExecSpy).toHaveBeenCalledTimes(2);
+      // Uses fresh post-lock meta height (71900005) rather than potentially stale pre-backfill height (71900000)
+      expect(mockBlueprint.periodicUpdate).toHaveBeenCalledWith(
+        expect.any(Function),
+        expect.any(Function),
+        71900005,
+        new Set(['0xpub1']),
+        false
+      );
+    });
+
+    test('Isolates decode and replay failures, skips locked or already-backfilled orders, and rebuilds state on replay', async () => {
+      jest.spyOn(AppMetaService, 'getTractorMeta').mockResolvedValue({ lastUpdate: 71900000 });
+      const malformedOrder = makeOrderRow({ blueprintHash: '0xmalformed', data: 'throws-on-decode' });
+      const badOrder = makeOrderRow({ blueprintHash: '0xbad', publisher: '0xBadPub' });
+      const lockedOrder = makeOrderRow({ blueprintHash: '0xlocked', publisher: '0xLockedPub' });
+      const racedOrder = makeOrderRow({ blueprintHash: '0xraced', publisher: '0xRacedPub' });
+      const goodCancelledOrder = makeOrderRow({
+        blueprintHash: '0xgood',
+        publisher: '0xGoodPub',
+        cancelled: true
+      });
+      const customOrder = makeOrderRow({ blueprintHash: '0xcustom', data: 'unmatched' });
+
+      jest.spyOn(TractorOrderRepository, 'findAllWithOptions').mockResolvedValue({
+        orders: [malformedOrder, badOrder, lockedOrder, racedOrder, goodCancelledOrder, customOrder],
+        total: 6
+      });
+      jest.spyOn(TractorOrderRepository, 'findByBlueprintHash').mockImplementation(async (hash) => {
+        if (hash === '0xlocked') {
+          return null; // Simulates FOR UPDATE SKIP LOCKED skipping a row locked by another process
+        }
+        if (hash === '0xraced') {
+          return { ...racedOrder, orderType: 'SOW' };
+        }
+        return [badOrder, goodCancelledOrder].find((o) => o.blueprintHash === hash) ?? null;
+      });
+      jest.spyOn(TractorService, 'updateOrders').mockResolvedValue([]);
+      jest.spyOn(TractorService, 'updateExecutions').mockResolvedValue([]);
+      jest.spyOn(TractorExecutionRepository, 'findAllWithOptions').mockImplementation(async ({ criteriaList }) => {
+        const hash = criteriaList[0].blueprintHash;
+        if (hash === '0xbad') {
+          return { executions: [{ id: 1, blueprintHash: '0xbad', nonce: 0n, executedTxn: '0xbadtx' }], total: 1 };
+        }
+        if (hash === '0xgood') {
+          return { executions: [{ id: 2, blueprintHash: '0xgood', nonce: 0n, executedTxn: '0xgoodtx' }], total: 1 };
+        }
+        return { executions: [], total: 0 };
+      });
+      const receiptSpy = jest.fn().mockImplementation(async (tx) => tx);
+      jest.spyOn(AlchemyUtil, 'providerForChain').mockReturnValue({
+        getTransactionReceipt: receiptSpy
+      });
+      jest.spyOn(TractorTask, '_getTractorTransactionEvents').mockImplementation(async (tx) => {
+        if (tx === '0xgoodtx') {
+          return [
+            { name: 'TractorExecutionBegan', args: { blueprintHash: '0xgood', nonce: 0 }, rawLog: { index: 1 } },
+            { name: 'Sow', rawLog: { index: 2 } },
+            { name: 'Tractor', args: { blueprintHash: '0xgood', nonce: 0 }, rawLog: { index: 3 } }
+          ];
+        }
+        return []; // Missing bounds for 0xbad
+      });
+
+      const goodBlueprintOrder = { blueprintHash: '0xgood', pintoSownCounter: 0n, orderComplete: false };
+      const mockBlueprint = {
+        orderType: 'SOW',
+        decodeBlueprintData: jest.fn((data) => {
+          if (data === 'throws-on-decode') {
+            throw new Error('malformed ABI');
+          }
+          return data === 'unmatched' ? { version: 'UNKNOWN', target: null, calldata: null } : { calldata: {} };
+        }),
+        tryAddRequisition: jest.fn().mockResolvedValue(1000000n),
+        getOrder: jest.fn().mockImplementation(async (hash) =>
+          hash === '0xgood' ? goodBlueprintOrder : { blueprintHash: hash }
+        ),
+        orderExecuted: jest.fn().mockImplementation(async (bo) => {
+          bo.pintoSownCounter += 100n;
+          bo.orderComplete = true;
+          return 0.25;
+        }),
+        orderCancelled: jest.fn().mockResolvedValue(),
+        periodicUpdate: jest.fn().mockResolvedValue()
+      };
+      jest.spyOn(TractorConstants, 'knownBlueprints').mockReturnValue({ SOW: mockBlueprint });
+
+      const result = await TractorTask.backfillUnknownOrders({ lastUpdate: 71900000 });
+
+      // 0xmalformed (decode error) + 0xbad (missing bounds) + 0xlocked (skipLocked) = 3 failed/retryable
+      expect(result).toEqual({ updatedOrders: 1, updatedExecutions: 1, failedOrders: 3 });
+      // customOrder + malformedOrder skipped before tryAddRequisition, lockedOrder + racedOrder skipped after lock check
+      expect(mockBlueprint.tryAddRequisition).toHaveBeenCalledTimes(2);
+      expect(goodBlueprintOrder).toEqual({ blueprintHash: '0xgood', pintoSownCounter: 100n, orderComplete: true });
+      expect(mockBlueprint.orderCancelled).toHaveBeenCalledTimes(1);
+      expect(mockBlueprint.orderCancelled).toHaveBeenCalledWith(
+        expect.objectContaining({ blueprintHash: '0xgood', cancelled: true })
+      );
       expect(mockBlueprint.periodicUpdate).toHaveBeenCalledWith(
         expect.any(Function),
         expect.any(Function),
         71900000,
+        new Set(['0xgoodpub']),
+        false
+      );
+    });
+
+    test('Refreshes pending backfill publishers on caught-up startup and retains them if advisory lock is contended', async () => {
+      jest.spyOn(AppMetaService, 'getTractorMeta').mockResolvedValue({ lastUpdate: 71900005 });
+      jest.spyOn(SnapshotSowService, 'nextSnapshotBlock').mockReturnValue(71901000);
+      jest.spyOn(TaskRangeUtil, 'getUpdateInfo').mockResolvedValue({
+        isInitialized: true,
+        lastUpdate: 71900005,
+        updateBlock: 71900005,
+        isCaughtUp: true,
+        meta: null
+      });
+      jest.spyOn(FilterLogs, 'getBeanstalkEvents').mockResolvedValue([]);
+      jest.spyOn(TractorTask, 'backfillUnknownOrders').mockImplementationOnce(async (_meta, pending) => {
+        pending.add('0xpub1');
+        return { updatedOrders: 1, updatedExecutions: 0, failedOrders: 0 };
+      });
+      jest
+        .spyOn(TractorTask, '_acquireTractorAdvisoryLock')
+        .mockResolvedValueOnce(false)
+        .mockResolvedValueOnce(true);
+
+      const mockBlueprint = {
+        periodicUpdate: jest.fn().mockResolvedValue()
+      };
+      jest.spyOn(TractorConstants, 'knownBlueprints').mockReturnValue({ SOW: mockBlueprint });
+
+      // First caught-up update: backfill succeeds, advisory lock contended -> defers refresh without clearing pending
+      await TractorTask.update();
+      expect(TractorTask._unknownOrderBackfillDone).toBe(true);
+      expect(TractorTask._pendingBackfillPublishers).toEqual(new Set(['0xpub1']));
+      expect(mockBlueprint.periodicUpdate).not.toHaveBeenCalled();
+
+      // Second caught-up update: advisory lock succeeds -> refreshes at fresh locked height and clears pending
+      await TractorTask.update();
+      expect(TractorTask._pendingBackfillPublishers.size).toBe(0);
+      expect(mockBlueprint.periodicUpdate).toHaveBeenCalledWith(
+        expect.any(Function),
+        expect.any(Function),
+        71900005,
         new Set(['0xpub1']),
         false
+      );
+    });
+
+    test('TractorService.cancelOrder acquires a row lock before reading and updating the order', async () => {
+      const orderRow = makeOrderRow({ blueprintHash: '0xcancel', orderType: 'SOW' });
+      const lockSpy = jest.spyOn(TractorOrderRepository, 'findByBlueprintHash').mockResolvedValue(orderRow);
+      const updateSpy = jest.spyOn(TractorService, 'updateOrders').mockResolvedValue([]);
+      const cancelSpy = jest.fn().mockResolvedValue();
+      jest.spyOn(TractorConstants, 'knownBlueprints').mockReturnValue({ SOW: { orderCancelled: cancelSpy } });
+
+      const dto = await TractorService.cancelOrder('0xcancel');
+
+      expect(lockSpy).toHaveBeenCalledWith('0xcancel', { lock: true });
+      expect(updateSpy).toHaveBeenCalledWith([expect.objectContaining({ blueprintHash: '0xcancel', cancelled: true })]);
+      expect(cancelSpy).toHaveBeenCalledTimes(1);
+      expect(dto.cancelled).toBe(true);
+    });
+
+    test('handleTractor locks the order row before reading orderType', async () => {
+      const lockSpy = jest.spyOn(TractorOrderRepository, 'findByBlueprintHash').mockResolvedValue(undefined);
+      jest.spyOn(AlchemyUtil, 'providerForChain').mockReturnValue({
+        getTransactionReceipt: jest.fn().mockResolvedValue('receipt')
+      });
+      jest.spyOn(PriceService, 'getTokenPrice').mockResolvedValue({ usdPrice: 1500 });
+      jest.spyOn(TractorService, 'getOrders').mockResolvedValue({ orders: [] });
+
+      await TractorTask.handleTractor({
+        name: 'Tractor',
+        args: { blueprintHash: '0xlockhash', nonce: 0, gasleft: 100 },
+        rawLog: { transactionHash: '0xtx', blockNumber: 1000, index: 5 }
+      });
+
+      expect(lockSpy).toHaveBeenCalledWith('0xlockhash', { lock: true });
+    });
+
+    test('Folds pending backfill publishers into live update periodicUpdate before snapshotting even on final retry attempt', async () => {
+      jest.spyOn(AppMetaService, 'getTractorMeta').mockResolvedValue({ lastUpdate: 10 });
+      jest.spyOn(SnapshotSowService, 'nextSnapshotBlock').mockReturnValue(4000);
+      jest.spyOn(TaskRangeUtil, 'getUpdateInfo').mockResolvedValue({
+        isInitialized: true,
+        lastUpdate: 2000,
+        updateBlock: 4000,
+        isCaughtUp: true,
+        meta: null
+      });
+      jest.spyOn(FilterLogs, 'getBeanstalkEvents').mockResolvedValue([]);
+      jest.spyOn(SiloEvents, 'getSiloDepositEvents').mockResolvedValue([]);
+      jest.spyOn(AppMetaService, 'setLastTractorUpdate').mockResolvedValue();
+
+      const callOrder = [];
+      const blueprintSpy = {
+        periodicUpdate: jest.fn().mockImplementation(async () => {
+          callOrder.push('periodicUpdate');
+        })
+      };
+      jest.spyOn(SnapshotSowService, 'takeSnapshot').mockImplementation(async () => {
+        callOrder.push('takeSnapshot');
+      });
+      jest.spyOn(TractorConstants, 'knownBlueprints').mockReturnValue({ SOW: blueprintSpy });
+      TractorTask._unknownOrderBackfillAttempts = 2; // Final attempt (3/3)
+      jest.spyOn(TractorTask, 'backfillUnknownOrders').mockImplementation(async (_meta, pending) => {
+        pending.add('0xpendingpub');
+        throw new Error('backfill error on final attempt');
+      });
+
+      await TractorTask.update();
+
+      expect(TractorTask._unknownOrderBackfillDone).toBe(true);
+      expect(callOrder).toEqual(['periodicUpdate', 'takeSnapshot']);
+      expect(blueprintSpy.periodicUpdate).toHaveBeenCalledWith(
+        expect.any(Function),
+        expect.any(Function),
+        4000,
+        new Set(['0xpendingpub']),
+        false
+      );
+      expect(TractorTask._pendingBackfillPublishers.size).toBe(0);
+    });
+
+    test('Skips live update when meta advanced concurrently before advisory lock acquisition', async () => {
+      jest
+        .spyOn(AppMetaService, 'getTractorMeta')
+        .mockResolvedValueOnce({ lastUpdate: 10 })
+        .mockResolvedValueOnce({ lastUpdate: 20 });
+      jest.spyOn(TractorTask, 'backfillUnknownOrders').mockResolvedValue({
+        updatedOrders: 0,
+        updatedExecutions: 0,
+        failedOrders: 0
+      });
+      jest.spyOn(SnapshotSowService, 'nextSnapshotBlock').mockReturnValue(4000);
+      jest.spyOn(TaskRangeUtil, 'getUpdateInfo').mockResolvedValue({
+        isInitialized: true,
+        lastUpdate: 10,
+        updateBlock: 4000,
+        isCaughtUp: true,
+        meta: null
+      });
+      jest.spyOn(FilterLogs, 'getBeanstalkEvents').mockResolvedValue([]);
+      jest.spyOn(SiloEvents, 'getSiloDepositEvents').mockResolvedValue([]);
+      const setMetaSpy = jest.spyOn(AppMetaService, 'setLastTractorUpdate').mockResolvedValue();
+
+      const retval = await TractorTask.update();
+
+      expect(retval).toBe(false);
+      expect(setMetaSpy).not.toHaveBeenCalled();
+    });
+
+    test('Skips post-backfill periodicUpdate when advisory lock is contended and supports forceRefresh recovery', async () => {
+      jest.spyOn(AppMetaService, 'getTractorMeta').mockResolvedValue({ lastUpdate: 71900009 });
+      const orderRow = makeOrderRow({ blueprintHash: '0xhash1', publisher: '0xPub1' });
+      jest
+        .spyOn(TractorOrderRepository, 'findAllWithOptions')
+        .mockResolvedValueOnce({ orders: [orderRow], total: 1 })
+        .mockResolvedValueOnce({ orders: [], total: 0 });
+      jest.spyOn(TractorOrderRepository, 'findByBlueprintHash').mockResolvedValueOnce(orderRow);
+      jest.spyOn(TractorService, 'updateOrders').mockResolvedValue([orderRow]);
+      jest.spyOn(TractorExecutionRepository, 'findAllWithOptions').mockResolvedValue({ executions: [], total: 0 });
+      const lockSpy = jest
+        .spyOn(TractorTask, '_acquireTractorAdvisoryLock')
+        .mockResolvedValueOnce(false)
+        .mockResolvedValueOnce(true);
+
+      const mockBlueprint = {
+        orderType: 'SOW',
+        decodeBlueprintData: jest.fn().mockReturnValue({ calldata: {} }),
+        tryAddRequisition: jest.fn().mockResolvedValue(1000000n),
+        getOrder: jest.fn().mockResolvedValue({ blueprintHash: '0xhash1' }),
+        orderCancelled: jest.fn(),
+        periodicUpdate: jest.fn().mockResolvedValue()
+      };
+      jest.spyOn(TractorConstants, 'knownBlueprints').mockReturnValue({ SOW: mockBlueprint });
+
+      const pending = new Set();
+      const firstResult = await TractorTask.backfillUnknownOrders({ lastUpdate: 71900000 }, pending);
+      expect(firstResult).toEqual({ updatedOrders: 1, updatedExecutions: 0, failedOrders: 0 });
+      expect(pending).toEqual(new Set(['0xpub1']));
+      expect(mockBlueprint.periodicUpdate).not.toHaveBeenCalled();
+
+      const cliRecovery = await TractorTask.backfillUnknownOrders({ lastUpdate: 71900000 }, null, {
+        forceRefresh: true
+      });
+      expect(cliRecovery).toEqual({ updatedOrders: 0, updatedExecutions: 0, failedOrders: 0 });
+      expect(lockSpy).toHaveBeenCalledTimes(2);
+      expect(mockBlueprint.periodicUpdate).toHaveBeenCalledWith(
+        expect.any(Function),
+        expect.any(Function),
+        71900009,
+        new Set(),
+        true
       );
     });
   });

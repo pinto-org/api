@@ -219,7 +219,7 @@ class TractorService {
 
   // Sets the cancelled field to true
   static async cancelOrder(blueprintHash) {
-    const order = await TractorOrderRepository.findByBlueprintHash(blueprintHash);
+    const order = await TractorOrderRepository.findByBlueprintHash(blueprintHash, { lock: true });
     if (order) {
       const dto = TractorOrderAssembler.fromModel(order);
       dto.cancelled = true;
