@@ -16,14 +16,16 @@ const SG_CACHE_CONFIG = {
     queryName: 'siloHourlySnapshots',
     client: (c) => c.SG.BEANSTALK,
     paginationSettings: paginationSettings('season'),
-    omitFields: ['silo']
+    omitFields: ['silo'],
+    requiredCacheLiftEntityFields: ['silo']
   },
   cache_fieldHourlySnapshots: {
     subgraph: 'pintostalk',
     queryName: 'fieldHourlySnapshots',
     client: (c) => c.SG.BEANSTALK,
     paginationSettings: paginationSettings('season'),
-    omitFields: ['field']
+    omitFields: ['field'],
+    requiredCacheLiftEntityFields: ['field']
   },
   cache_gaugesInfoHourlySnapshots: {
     subgraph: 'pintostalk',
@@ -58,7 +60,8 @@ const SG_CACHE_CONFIG = {
     queryName: 'siloAssetHourlySnapshots',
     client: (c) => c.SG.BEANSTALK,
     paginationSettings: paginationSettings('season'),
-    omitFields: ['siloAsset']
+    omitFields: ['siloAsset'],
+    requiredCacheLiftEntityFields: ['siloAsset']
   },
   cache_tractorHourlySnapshots: {
     subgraph: 'pintostalk',
@@ -101,7 +104,8 @@ const SG_CACHE_CONFIG = {
     queryName: 'farmerBalanceHourlySnapshots',
     client: (c) => c.SG.BEAN,
     paginationSettings: paginationSettings('seasonNumber'),
-    omitFields: ['farmerBalance', 'season']
+    omitFields: ['farmerBalance', 'season'],
+    requiredCacheLiftEntityFields: ['farmerBalance']
   },
   cache_poolHourlySnapshots: {
     subgraph: 'pinto',

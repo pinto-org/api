@@ -1,7 +1,27 @@
 const { GraphQLClient } = require('graphql-request');
-const fs = require('fs');
 
 const BASE_URL = 'https://graph.pinto.money/';
+
+function readHeader(headers, name) {
+  if (!headers) {
+    return null;
+  }
+  if (typeof headers.get === 'function') {
+    return headers.get(name) ?? null;
+  }
+  return headers[name] ?? headers[name.toLowerCase()] ?? null;
+}
+
+function extractMeta(headers) {
+  if (!headers) {
+    return null;
+  }
+  return {
+    version: readHeader(headers, 'x-version'),
+    deployment: readHeader(headers, 'x-deployment'),
+    indexedBlock: readHeader(headers, 'x-indexed-block')
+  };
+}
 
 class SubgraphClients {
   static _clients = {};
@@ -16,26 +36,41 @@ class SubgraphClients {
 
   // let callNumber = 1;
   static fromUrl(url) {
-    const requestFunction = async (query) => {
+    const requestFunction = async (query, options = {}) => {
       const client = this._getClient(url);
-      const res = await client.rawRequest(query);
+      let timeoutId;
+      let controller;
+      let signal = options.signal;
 
-      // Attach response metadata to the client function
-      requestFunction.meta = {
-        version: res.headers.get('x-version'),
-        deployment: res.headers.get('x-deployment'),
-        indexedBlock: res.headers.get('x-indexed-block')
-      };
+      if (!signal && options.timeoutMs > 0) {
+        controller = new AbortController();
+        signal = controller.signal;
+        timeoutId = setTimeout(() => {
+          controller.abort(new Error(`Subgraph request timed out after ${options.timeoutMs}ms`));
+        }, options.timeoutMs);
+      }
 
-      // if (EnvUtil.getDeploymentEnv().includes('local')) {
-      //   // Use this to assist in mocking. Should be commented in/out as needed.
-      //   await fs.promises.writeFile(
-      //     `${__dirname}/../../test/mock-responses/subgraph/silo-apy/gaugeApyInputs_${callNumber++}.json`,
-      //     JSON.stringify(response, null, 2)
-      //   );
-      //   console.log('wrote subgraph output to test directory');
-      // }
-      return res.data;
+      try {
+        const res = signal ? await client.rawRequest({ query, signal }) : await client.rawRequest(query);
+
+        // Attach response metadata to the client function and pass per-call metadata via onMeta
+        const meta = extractMeta(res.headers);
+        requestFunction.meta = meta;
+        options.onMeta?.(meta);
+
+        return res.data;
+      } catch (err) {
+        const errorMeta = extractMeta(err?.response?.headers);
+        if (errorMeta?.deployment) {
+          requestFunction.meta = errorMeta;
+          options.onMeta?.(errorMeta);
+        }
+        throw err;
+      } finally {
+        if (timeoutId) {
+          clearTimeout(timeoutId);
+        }
+      }
     };
     return requestFunction;
   }
