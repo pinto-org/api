@@ -16,8 +16,8 @@ const BlueprintConstants = require('./blueprint-constants');
 class TractorSowService extends Blueprint {
   static orderType = TractorOrderType.SOW;
   static allowedBlueprintFunctions = {
-    V0: ['sowBlueprintv0', 'sowBlueprint'],
-    REFERRAL: ['sowBlueprintReferral']
+    V0: ['sowBlueprintv0', 'sowBlueprint', 'sowBlueprintTimestamp'],
+    REFERRAL: ['sowBlueprintReferral', 'sowBlueprintTimestampReferral']
   };
   static orderModel = sequelize.models.TractorOrderSow;
   static orderAssembler = SowOrderAssembler;
@@ -203,8 +203,30 @@ class TractorSowService extends Blueprint {
     ];
   }
 
+  static _usesNewHelpers(target) {
+    const c = C();
+    return (
+      !!target &&
+      [c.SOW_V2, c.SOW_REFERRAL_V2, c.SOW_REDEMPTION_V2, c.SOW_TIMESTAMP, c.SOW_REDEMPTION_TIMESTAMP].includes(target)
+    );
+  }
+
+  // The existing delay column stores the raw argument. The signed selector determines its unit.
+  static restoreDelayUnit(order, data) {
+    if (!order || order.runBlocksAfterSunrise === undefined || typeof data !== 'string') return;
+    // Avoid decoding large historical batches unless a timestamp target is present.
+    const raw = data.toLowerCase();
+    if (![C().SOW_TIMESTAMP, C().SOW_REDEMPTION_TIMESTAMP].some((addr) => addr && raw.includes(addr.slice(2)))) return;
+    const { target } = this.decodeBlueprintData(data);
+    if (target && (target === C().SOW_TIMESTAMP || target === C().SOW_REDEMPTION_TIMESTAMP)) {
+      order.runSecondsAfterSunrise = order.runBlocksAfterSunrise;
+      delete order.runBlocksAfterSunrise;
+    }
+  }
+
   static _combineHelpersForTarget(target) {
     const c = C();
+    if (this._usesNewHelpers(target)) return Contracts.get(c.TRACTOR_HELPERS_V2);
     if (target === c.SOW_V1 || target === c.SOW_REFERRAL_V1 || target === c.SOW_REDEMPTION) {
       return Contracts.get(c.TRACTOR_HELPERS);
     }
@@ -312,8 +334,9 @@ class TractorSowService extends Blueprint {
       return { plan: null, totalAvailableBeans: 0n };
     }
     const c = C();
-    if (target === c.SOW_REDEMPTION) {
-      const redemptionHelpers = Contracts.get(c.SILO_REDEMPTION_HELPERS);
+    const newHelpers = this._usesNewHelpers(target);
+    if (target === c.SOW_REDEMPTION || target === c.SOW_REDEMPTION_V2 || target === c.SOW_REDEMPTION_TIMESTAMP) {
+      const redemptionHelpers = Contracts.get(newHelpers ? c.SILO_REDEMPTION_HELPERS_V2 : c.SILO_REDEMPTION_HELPERS);
       const excludedTotal = excludingPlan?.totalAvailableBeans ? BigInt(excludingPlan.totalAvailableBeans) : 0n;
       const plan = await redemptionHelpers.getWithdrawalPlan(
         {
@@ -330,8 +353,10 @@ class TractorSowService extends Blueprint {
       return this._buildIncrementalRedemptionPlan(plan, excludingPlan, targetBeans);
     }
 
-    if (target === c.SOW_V1 || target === c.SOW_REFERRAL_V1 || target === c.SOW_REFERRAL) {
-      const siloHelpers = Contracts.get(target === c.SOW_REFERRAL ? c.SOW_REFERRAL_SILO_HELPERS : c.SILO_HELPERS);
+    if (newHelpers || target === c.SOW_V1 || target === c.SOW_REFERRAL_V1 || target === c.SOW_REFERRAL) {
+      const siloHelpers = Contracts.get(
+        newHelpers ? c.SILO_HELPERS_V2 : target === c.SOW_REFERRAL ? c.SOW_REFERRAL_SILO_HELPERS : c.SILO_HELPERS
+      );
       const plan = await siloHelpers.getWithdrawalPlanExcludingPlan(
         { target: 'SuperContract', skipTransform: true, skipRetry: (e) => e.reason === 'No beans available' },
         publisher,

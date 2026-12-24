@@ -16,6 +16,7 @@ const PriceService = require('../../service/price-service');
 const SnapshotConvertUpService = require('../../service/tractor/snapshots/snapshot-convert-up-service');
 const SnapshotSowService = require('../../service/tractor/snapshots/snapshot-sow-service');
 const TractorService = require('../../service/tractor/tractor-service');
+const Blueprint = require('../../service/tractor/blueprints/blueprint');
 const Concurrent = require('../../utils/async/concurrent');
 const AsyncContext = require('../../utils/async/context');
 const Discord = require('../../utils/discord');
@@ -239,13 +240,27 @@ class TractorTask extends IndexingTask {
       c.SOW_REDEMPTION,
       c.SOW_REFERRAL_V1,
       c.CONVERT_UP_V1,
-      c.TRACTOR_HELPERS
+      c.TRACTOR_HELPERS,
+      c.SOW_V2,
+      c.SOW_REFERRAL_V2,
+      c.SOW_REDEMPTION_V2,
+      c.SOW_TIMESTAMP,
+      c.SOW_REDEMPTION_TIMESTAMP,
+      c.CONVERT_UP_V2,
+      c.MOW_PLANT_HARVEST
     ].filter(Boolean);
     return [Contracts.getBeanstalk(), ...addresses.map((addr) => Contracts.get(addr))];
   }
 
   static async _getTractorTransactionEvents(receipt) {
     return await FilterLogs.getTransactionEvents(this._tractorEventContracts(), receipt);
+  }
+
+  static async _mowRewardUsd(innerEvents) {
+    const rewards = innerEvents.filter(
+      (e) => e.name === 'OperatorReward' && e.rawLog.address.toLowerCase() === C().MOW_PLANT_HARVEST
+    );
+    return Blueprint.operatorRewardUsd(rewards);
   }
 
   static async handleTractor(event, context = {}) {
@@ -296,6 +311,18 @@ class TractorTask extends IndexingTask {
       if (existingExec.tipUsd !== undefined && existingExec.tipUsd !== null) {
         dto.tipUsd = existingExec.tipUsd;
       }
+    }
+    // Mow / Plant / Harvest stays in the generic tables. Its payment depends on the
+    // actions actually performed, so read the reward from this execution only.
+    if (
+      !order.orderType &&
+      dto.tipUsd == null &&
+      Blueprint.decodeBlueprintData(order.data, 'MOW_PLANT_HARVEST').calldata
+    ) {
+      const innerEvents = txnEvents.filter(
+        (e) => logIndex(e.rawLog) > logIndex(began.rawLog) && logIndex(e.rawLog) < logIndex(event.rawLog)
+      );
+      dto.tipUsd = (await this._mowRewardUsd(innerEvents)) ?? null;
     }
     const [inserted] = await TractorService.updateExecutions([dto]);
 
@@ -392,11 +419,11 @@ class TractorTask extends IndexingTask {
   static async _runStartupUnknownOrderBackfill(meta) {
     this._unknownOrderBackfillAttempts += 1;
     try {
-      const { updatedOrders, updatedExecutions, failedOrders = 0 } = await this.backfillUnknownOrders(
-        meta,
-        this._pendingBackfillPublishers,
-        { skipPeriodicUpdate: true }
-      );
+      const {
+        updatedOrders,
+        updatedExecutions,
+        failedOrders = 0
+      } = await this.backfillUnknownOrders(meta, this._pendingBackfillPublishers, { skipPeriodicUpdate: true });
       Log.info(
         `Unknown tractor order backfill complete: updatedOrders=${updatedOrders}, updatedExecutions=${updatedExecutions}, failedOrders=${failedOrders}.`
       );
@@ -468,7 +495,8 @@ class TractorTask extends IndexingTask {
             typeof blueprintTask.decodeBlueprintData !== 'function' ||
             Boolean(blueprintTask.decodeBlueprintData(order.data)?.calldata)
         );
-        if (!mightMatch) {
+        const mow = !mightMatch && Boolean(Blueprint.decodeBlueprintData(order.data, 'MOW_PLANT_HARVEST').calldata);
+        if (!mightMatch && !mow) {
           continue;
         }
 
@@ -496,11 +524,11 @@ class TractorTask extends IndexingTask {
               break;
             }
           }
-          if (!matchedBlueprint) {
+          if (!matchedBlueprint && !mow) {
             return null;
           }
 
-          const blueprintOrder = await matchedBlueprint.getOrder(targetOrder.blueprintHash);
+          const blueprintOrder = await matchedBlueprint?.getOrder(targetOrder.blueprintHash);
           const execPageSize = 500;
           const executions = [];
           let execSkip = 0;
@@ -521,6 +549,7 @@ class TractorTask extends IndexingTask {
           let orderUpdatedExecutions = 0;
           const txnEventsCache = new Map();
           for (const exec of executions) {
+            if (mow && exec.tipUsd != null) continue;
             const txnEvents = await getOrSet(txnEventsCache, exec.executedTxn, async () => {
               const receipt = await C().RPC.getTransactionReceipt(exec.executedTxn);
               return await this._getTractorTransactionEvents(receipt);
@@ -545,7 +574,10 @@ class TractorTask extends IndexingTask {
             const innerEvents = txnEvents.filter(
               (e) => logIndex(e.rawLog) > logIndex(began.rawLog) && logIndex(e.rawLog) < logIndex(end.rawLog)
             );
-            const tipUsd = await matchedBlueprint.orderExecuted(blueprintOrder, exec, innerEvents);
+            const tipUsd = mow
+              ? await this._mowRewardUsd(innerEvents)
+              : await matchedBlueprint.orderExecuted(blueprintOrder, exec, innerEvents);
+            if (mow && tipUsd == null) continue;
             if (tipUsd !== undefined && tipUsd !== null) {
               exec.tipUsd = tipUsd;
               await TractorService.updateExecutions([exec]);
@@ -553,6 +585,8 @@ class TractorTask extends IndexingTask {
             orderUpdatedExecutions += 1;
           }
 
+          // No order table or funding snapshots for Mow / Plant / Harvest.
+          if (mow) return orderUpdatedExecutions ? { updatedExecutions: orderUpdatedExecutions } : null;
           if (targetOrder.cancelled) {
             await matchedBlueprint.orderCancelled(targetOrder);
           }
