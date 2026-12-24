@@ -82,7 +82,7 @@ class BlueprintService {
   /**
    * Decodes blueprint-specific data if it matches a known blueprint version
    */
-  static decodeBlueprintData(blueprintData) {
+  static decodeBlueprintData(blueprintData, expectedType = this.orderType) {
     const unknown = { version: 'UNKNOWN', target: null, calldata: null };
     if (!blueprintData || typeof blueprintData !== 'string') {
       return unknown;
@@ -96,9 +96,10 @@ class BlueprintService {
 
     const allowedByType = {
       SOW: {
-        V0: ['sowBlueprintv0', 'sowBlueprint'],
-        REFERRAL: ['sowBlueprintReferral']
+        V0: ['sowBlueprintv0', 'sowBlueprint', 'sowBlueprintTimestamp'],
+        REFERRAL: ['sowBlueprintReferral', 'sowBlueprintTimestampReferral']
       },
+      MOW_PLANT_HARVEST: { V0: ['mowPlantHarvestBlueprint'] },
       CONVERT_UP: {
         V0: ['convertUpBlueprint']
       }
@@ -133,10 +134,13 @@ class BlueprintService {
           continue;
         }
 
-        for (const { orderType, version } of candidates) {
+        for (const candidate of candidates) {
+          const { orderType } = candidate;
+          // Both timestamp contracts use the same address for regular and referral orders.
+          const version = calldata.name === 'sowBlueprintTimestampReferral' ? 'REFERRAL' : candidate.version;
           const allowed =
             orderType === this.orderType
-              ? this.allowedBlueprintFunctions?.[version] ?? allowedByType[orderType]?.[version]
+              ? (this.allowedBlueprintFunctions?.[version] ?? allowedByType[orderType]?.[version])
               : allowedByType[orderType]?.[version];
           if (allowed && !allowed.includes(calldata.name)) {
             continue;
@@ -150,7 +154,7 @@ class BlueprintService {
         }
       }
     }
-    if (matches.length !== 1 || matches[0].orderType !== this.orderType) {
+    if (matches.length !== 1 || matches[0].orderType !== expectedType) {
       return unknown;
     }
     const { version, target, calldata } = matches[0];
@@ -172,7 +176,10 @@ class BlueprintService {
     });
     await this.updateExecutions([blueprintExecutionDto]);
 
-    // Return amount of tip paid in usd
+    return this.operatorRewardUsd(innerEvents);
+  }
+
+  static async operatorRewardUsd(innerEvents) {
     const operatorReward = innerEvents.find((e) => e.name === 'OperatorReward');
     if (operatorReward && operatorReward.args.token.toLowerCase() === C().BEAN) {
       const beanPrice = await PriceService.getBeanPrice({ blockNumber: operatorReward.rawLog.blockNumber });

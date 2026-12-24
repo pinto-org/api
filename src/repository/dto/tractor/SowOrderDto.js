@@ -22,7 +22,11 @@ class SowOrderDto {
       this.minTemp = sowParams.minTemp;
       this.maxPodlineLength = sowParams.maxPodlineLength;
       this.maxGrownStalkPerBdv = sowParams.maxGrownStalkPerBdv;
-      this.runBlocksAfterSunrise = sowParams.runBlocksAfterSunrise;
+      if (sowParams.runSecondsAfterSunrise !== undefined) {
+        this.runSecondsAfterSunrise = sowParams.runSecondsAfterSunrise;
+      } else {
+        this.runBlocksAfterSunrise = sowParams.runBlocksAfterSunrise;
+      }
       this.slippageRatio = sowParams.slippageRatio;
       if (blueprintVersion === 'REFERRAL') {
         this.referralAddress = callArgs.params.referral;

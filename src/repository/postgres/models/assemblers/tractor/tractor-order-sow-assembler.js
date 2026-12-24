@@ -17,7 +17,7 @@ class SowOrderAssembler {
       minTemp: orderDto.minTemp,
       maxPodlineLength: orderDto.maxPodlineLength,
       maxGrownStalkPerBdv: orderDto.maxGrownStalkPerBdv,
-      runBlocksAfterSunrise: orderDto.runBlocksAfterSunrise,
+      runBlocksAfterSunrise: orderDto.runSecondsAfterSunrise ?? orderDto.runBlocksAfterSunrise,
       slippageRatio: orderDto.slippageRatio,
       referralAddress: orderDto.referralAddress
     };

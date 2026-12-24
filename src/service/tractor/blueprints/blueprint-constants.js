@@ -11,6 +11,13 @@ class BlueprintConstants {
     if (c.SOW_REFERRAL_V1) map.SOW[c.SOW_REFERRAL_V1] = 'REFERRAL';
     if (c.CONVERT_UP_V0) map.CONVERT_UP[c.CONVERT_UP_V0] = 'V0';
     if (c.CONVERT_UP_V1) map.CONVERT_UP[c.CONVERT_UP_V1] = 'V0';
+    if (c.SOW_V2) map.SOW[c.SOW_V2] = 'V0';
+    if (c.SOW_REFERRAL_V2) map.SOW[c.SOW_REFERRAL_V2] = 'REFERRAL';
+    if (c.SOW_REDEMPTION_V2) map.SOW[c.SOW_REDEMPTION_V2] = 'V0';
+    if (c.SOW_TIMESTAMP) map.SOW[c.SOW_TIMESTAMP] = 'V0';
+    if (c.SOW_REDEMPTION_TIMESTAMP) map.SOW[c.SOW_REDEMPTION_TIMESTAMP] = 'V0';
+    if (c.CONVERT_UP_V2) map.CONVERT_UP[c.CONVERT_UP_V2] = 'V0';
+    if (c.MOW_PLANT_HARVEST) map.MOW_PLANT_HARVEST = { [c.MOW_PLANT_HARVEST]: 'V0' };
     return map;
   }
 

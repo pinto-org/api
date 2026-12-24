@@ -210,6 +210,9 @@ class TractorConvertUpService extends Blueprint {
 
   static _helpersForTarget(target) {
     const c = C();
+    if (target && target === c.CONVERT_UP_V2) {
+      return { tractorHelpers: Contracts.get(c.TRACTOR_HELPERS_V2), siloHelpers: Contracts.get(c.SILO_HELPERS_V2) };
+    }
     if (target === c.CONVERT_UP_V1) {
       return {
         tractorHelpers: Contracts.get(c.TRACTOR_HELPERS),

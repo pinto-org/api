@@ -97,6 +97,7 @@ class TractorService {
         // Attach the blueprint specific dto to the order dto
         for (const order of ordersByType[type]) {
           order.blueprintData = dataByHash[order.blueprintHash];
+          service.restoreDelayUnit?.(order.blueprintData, order.data);
         }
         // For orders which didnt match the blueprint params, remove from the outer response
         orderDtos = orderDtos.filter((order) => !!dataByHash[order.blueprintHash]);

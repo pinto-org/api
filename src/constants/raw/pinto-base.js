@@ -18,6 +18,7 @@ const convertUpTractorHelpersAbi = require('../../datasources/abi/tractor/conver
 const convertUpSiloHelpersAbi = require('../../datasources/abi/tractor/convert-up/v0/SiloHelpers.json');
 
 const contracts = {
+  ...require('./tractor-base'),
   BEANSTALK: ['0xD1A0D188E861ed9d15773a2F3574a2e94134bA8f', null, pintoDiamondAbi],
   BEAN: ['0xb170000aeeFa790fa61D6e837d1035906839a3c8', 6, erc20Abi],
   PINTOWETH: ['0x3e11001CfbB6dE5737327c59E10afAB47B82B5d3', 18, wellAbi],
