@@ -33,8 +33,15 @@ const mapping = [
   {
     chain: 'base',
     start: 28930862,
-    end: 'latest',
+    end: 74696501,
     address: '0x13D25ABCB6a19948d35654715c729c6501230b49',
+    abi: require('../../abi/price/PintostalkPrice.json')
+  },
+  {
+    chain: 'base',
+    start: 74696501,
+    end: 'latest',
+    address: '0x27C6af4B2BA7b306514716a211b30de6dAB293A0',
     abi: require('../../abi/price/PintostalkPrice.json')
   }
 ];
