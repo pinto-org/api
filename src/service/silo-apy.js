@@ -15,15 +15,82 @@ const YieldModelAssembler = require('../repository/postgres/models/assemblers/yi
 const RestParsingUtil = require('../utils/rest-parsing');
 const { C } = require('../constants/runtime-constants');
 
+// How long an answer is returned without asking the subgraph whether a new season has begun
+const LATEST_CHECK_INTERVAL_MS = 30 * 1000;
+// How long an answer can stand in while newer yields are unavailable. The answer names its season.
+const LATEST_MAX_AGE_MS = 6 * 60 * 60 * 1000;
+const LATEST_MAX_ENTRIES = 100;
+const LATEST_MAX_KEY_LENGTH = 1000;
+
 class SiloApyService {
   static DEFAULT_WINDOWS = [24, 168, 720];
 
+  // Most recent answers to requests for the latest season, and the lookups in progress
+  static #latest = new Map();
+  static #pending = new Map();
+
   /**
-   * Gets the requested vAPY, calculating if needed
+   * Gets the requested vAPY, calculating if needed.
+   * Yields of the latest season change once per season, so the answers are kept until the next one. This spares the
+   * subgraph, and leaves an answer to return when the subgraph is unavailable or over its rate limit.
    * @param {GetApyRequest} request
    * @returns {Promise<CalcApysResult>}
    */
   static async getApy(request) {
+    if (
+      (request.season !== undefined && request.season !== null) ||
+      (request.options && !RestParsingUtil.onlyHasProperties(request.options, ['initType']))
+    ) {
+      return await this.findOrCalcApy(request);
+    }
+
+    const key = JSON.stringify([C().CHAIN, request.emaWindows, request.tokens, request.options?.initType]);
+    const kept = this.#latest.get(key);
+    if (kept && Date.now() < kept.nextCheck) {
+      return kept.result;
+    }
+    if (!this.#pending.has(key)) {
+      this.#pending.set(
+        key,
+        this.#getLatestApy(request, key, kept).finally(() => this.#pending.delete(key))
+      );
+    }
+    return await this.#pending.get(key);
+  }
+
+  static async #getLatestApy(request, key, kept) {
+    try {
+      const { season } = await BeanstalkSubgraphRepository.getLatestSeason();
+      const result = kept?.season === season ? kept.result : await this.findOrCalcApy({ ...request, season });
+      if (key.length <= LATEST_MAX_KEY_LENGTH) {
+        this.#latest.delete(key);
+        if (this.#latest.size >= LATEST_MAX_ENTRIES) {
+          this.#latest.delete(this.#latest.keys().next().value);
+        }
+        const now = Date.now();
+        this.#latest.set(key, { season, result, confirmedAt: now, nextCheck: now + LATEST_CHECK_INTERVAL_MS });
+      }
+      return result;
+    } catch (err) {
+      if (err instanceof InputError || !kept || Date.now() - kept.confirmedAt > LATEST_MAX_AGE_MS) {
+        throw err;
+      }
+      kept.nextCheck = Date.now() + LATEST_CHECK_INTERVAL_MS;
+      console.log(`Returning the yields of season ${kept.season}, newer ones are unavailable: ${err.message}`);
+      return kept.result;
+    }
+  }
+
+  static clearLatest() {
+    this.#latest.clear();
+  }
+
+  /**
+   * Finds the requested vAPY in the database, or calculates it
+   * @param {GetApyRequest} request
+   * @returns {Promise<CalcApysResult>}
+   */
+  static async findOrCalcApy(request) {
     // Check whether this request is suitable to be serviced from the database directly
     if (
       (!request.options || RestParsingUtil.onlyHasProperties(request.options, ['initType'])) &&

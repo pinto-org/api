@@ -2,6 +2,24 @@ const { GraphQLClient } = require('graphql-request');
 
 const BASE_URL = 'https://graph.pinto.money/';
 
+// The proxy refuses requests over its rate limit without processing them, and the limit refills continuously.
+const RATE_LIMIT_RETRY_DELAYS_MS = [300, 900];
+
+async function rawRequest(client, query, signal) {
+  for (let attempt = 0; ; ++attempt) {
+    try {
+      return signal ? await client.rawRequest({ query, signal }) : await client.rawRequest(query);
+    } catch (err) {
+      if (err?.response?.status !== 429 || attempt === RATE_LIMIT_RETRY_DELAYS_MS.length || signal?.aborted) {
+        throw err;
+      }
+      // Up to 50% extra, so that requests refused together do not return together
+      const delay = RATE_LIMIT_RETRY_DELAYS_MS[attempt] * (1 + Math.random() / 2);
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+}
+
 function readHeader(headers, name) {
   if (!headers) {
     return null;
@@ -51,7 +69,7 @@ class SubgraphClients {
       }
 
       try {
-        const res = signal ? await client.rawRequest({ query, signal }) : await client.rawRequest(query);
+        const res = await rawRequest(client, query, signal);
 
         // Attach response metadata to the client function and pass per-call metadata via onMeta
         const meta = extractMeta(res.headers);
@@ -77,7 +95,8 @@ class SubgraphClients {
 
   static _getClient(url) {
     if (!this._clients[url]) {
-      this._clients[url] = new GraphQLClient(url);
+      // The fetch bundled with graphql-request fails on larger responses in recent versions of Node 22
+      this._clients[url] = new GraphQLClient(url, { fetch: globalThis.fetch });
     }
     return this._clients[url];
   }
