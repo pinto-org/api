@@ -62,6 +62,18 @@ describe('ExchangeService', () => {
     expect(tickers[0].low[1]).toBeCloseTo(0.000383640247389837, 5);
   });
 
+  it('should skip pools without liquidity and not calculate their depth', async () => {
+    const wellsResponse = require('../mock-responses/subgraph/basin/wells.json');
+    jest.spyOn(mockBasinSG, 'rawRequest').mockResolvedValue(mockWrappedSgReturnData(wellsResponse));
+    jest.spyOn(BasinSubgraphRepository, 'getAllTrades').mockResolvedValue(undefined);
+    jest.spyOn(ExchangeService, 'priceEventsByWell').mockReturnValueOnce(undefined);
+    jest.spyOn(LiquidityUtil, 'calcWellLiquidityUSD').mockResolvedValue(0);
+    const depth = jest.spyOn(LiquidityUtil, 'calcDepth').mockReset().mockRejectedValue(new Error('division by zero'));
+
+    expect(await getTickers({ blockNumber: 19000000 })).toEqual([]);
+    expect(depth).not.toHaveBeenCalled();
+  });
+
   test('Returns correct high/low prices over the given period', () => {
     const mockPriceEvents = require('../mock-responses/exchange/priceChanges.json');
     const mockWellDto = {
