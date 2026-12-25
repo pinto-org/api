@@ -29,18 +29,17 @@ class ExchangeService {
     const batchPromiseGenerators = [];
     for (const well of Object.values(allWells)) {
       batchPromiseGenerators.push(async () => {
-        const [beanToken, nonBeanToken] = await Promise.all(well.tokens.map((t) => ERC20Info.getTokenInfo(t.address)));
-
-        const [poolLiquidity, depth2] = await Promise.all([
-          LiquidityUtil.calcWellLiquidityUSD(well, block.number),
-          LiquidityUtil.calcDepth(well, 2)
-        ]);
-        const priceStats = ExchangeService.getWellPriceStats(well, allPriceEvents);
-
-        // Filter pools having < 1k liquidity
+        // Filter pools having < 1k liquidity. This must come first, there is no depth to calculate in an empty pool.
+        const poolLiquidity = await LiquidityUtil.calcWellLiquidityUSD(well, block.number);
         if (poolLiquidity < 1000) {
           return;
         }
+
+        const [beanToken, nonBeanToken, depth2] = await Promise.all([
+          ...well.tokens.map((t) => ERC20Info.getTokenInfo(t.address)),
+          LiquidityUtil.calcDepth(well, 2)
+        ]);
+        const priceStats = ExchangeService.getWellPriceStats(well, allPriceEvents);
 
         return {
           wellAddress: well.address,

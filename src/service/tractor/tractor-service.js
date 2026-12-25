@@ -99,8 +99,8 @@ class TractorService {
           order.blueprintData = dataByHash[order.blueprintHash];
           service.restoreDelayUnit?.(order.blueprintData, order.data);
         }
-        // For orders which didnt match the blueprint params, remove from the outer response
-        orderDtos = orderDtos.filter((order) => !!dataByHash[order.blueprintHash]);
+        // For orders of this type which didnt match the blueprint params, remove from the outer response
+        orderDtos = orderDtos.filter((order) => order.orderType !== type || !!dataByHash[order.blueprintHash]);
       }
     }
 
@@ -186,8 +186,10 @@ class TractorService {
         for (const execution of executionsByType[type]) {
           execution.blueprintData = dataById[execution.id];
         }
-        // For executions which didnt match the blueprint params, remove from the outer response
-        executionDtos = executionDtos.filter((execution) => !!dataById[execution.id]);
+        // For executions of this type which didnt match the blueprint params, remove from the outer response
+        executionDtos = executionDtos.filter(
+          (execution) => execution.orderInfo.orderType !== type || !!dataById[execution.id]
+        );
       }
     }
 
