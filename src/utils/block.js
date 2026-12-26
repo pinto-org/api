@@ -1,5 +1,6 @@
 const { C } = require('../constants/runtime-constants');
 const CommonSubgraphRepository = require('../repository/subgraph/common-subgraph');
+const ChainUtil = require('./chain');
 
 class BlockUtil {
   // Returns the block data to use for the given options. Both are optional
@@ -24,46 +25,46 @@ class BlockUtil {
     return await C().RPC.getBlock(blockToUse);
   }
 
-  // Performs a binary search lookup to find the ethereum block number closest to this timestamp
+  // Finds the block closest to this timestamp. The number of blocks per second changes with upgrades of the chain,
+  // therefore the estimate only serves as the first guess of a search between the start block and the latest block.
   static async findBlockByTimestamp(timestamp) {
     const provider = C().RPC;
     const startBlock = C().MILESTONE.startSeasonBlock ?? 22622961;
     const startTimestamp = C().MILESTONE.startSeasonBlockTimestamp ?? 1732035269;
     const requestedTimestamp = Number(timestamp);
-    const estimatedBlockNumber = Math.max(
-      startBlock,
-      startBlock + Math.floor((requestedTimestamp - startTimestamp) / 2)
-    );
-    let bestBlock = await provider.getBlock(estimatedBlockNumber);
-
-    if (!bestBlock) {
-      return await provider.getBlock('latest');
-    }
-    if (bestBlock.timestamp === requestedTimestamp || estimatedBlockNumber === startBlock) {
-      return bestBlock;
+    if (requestedTimestamp <= startTimestamp) {
+      return await provider.getBlock(startBlock);
     }
 
-    const direction = bestBlock.timestamp < requestedTimestamp ? 1 : -1;
-    let cursorBlockNumber = bestBlock.number;
-    for (let i = 1; i <= 3; ++i) {
-      cursorBlockNumber += direction;
-      if (cursorBlockNumber < startBlock) {
-        break;
-      }
-      const nextBlock = await provider.getBlock(cursorBlockNumber);
-      if (!nextBlock) {
-        break;
-      }
+    let upper = await provider.getBlock('latest');
+    if (requestedTimestamp >= upper.timestamp) {
+      return upper;
+    }
+    let lower = { number: startBlock, timestamp: startTimestamp };
 
-      bestBlock = this._closestBlock(requestedTimestamp, bestBlock, nextBlock);
-      if (
-        (direction > 0 && nextBlock.timestamp >= requestedTimestamp) ||
-        (direction < 0 && nextBlock.timestamp <= requestedTimestamp)
-      ) {
-        break;
+    let next = ChainUtil.estimateBlock(C().CHAIN, requestedTimestamp, startBlock, startTimestamp);
+    // How far the search moves from the estimate. Doubles each time, until the block is enclosed on both sides.
+    let step = 1;
+    while (upper.number - lower.number > 1) {
+      next = Math.min(Math.max(next, lower.number + 1), upper.number - 1);
+      const block = await provider.getBlock(next);
+      if (block.timestamp === requestedTimestamp) {
+        return block;
+      }
+      if (block.timestamp < requestedTimestamp) {
+        lower = block;
+        next = block.number + step;
+      } else {
+        upper = block;
+        next = block.number - step;
+      }
+      step *= 2;
+      if (next <= lower.number || next >= upper.number) {
+        next = Math.floor((lower.number + upper.number) / 2);
       }
     }
-    return bestBlock;
+    const closest = this._closestBlock(requestedTimestamp, lower, upper);
+    return closest.number === startBlock ? await provider.getBlock(startBlock) : closest;
   }
 
   static _closestBlock(timestamp, a, b) {
