@@ -1,4 +1,5 @@
 const BlockUtil = require('../src/utils/block');
+const ChainUtil = require('../src/utils/chain');
 
 // Create the provider beforehand as otherwise it would be re-created on each invocation to then
 const provider = { getBlock: async () => {} };
@@ -53,25 +54,55 @@ describe('Utils', () => {
     expect(result.number).toEqual(19500000);
   });
 
-  test('Finds Base block by timestamp with arithmetic estimate', async () => {
-    mockPintoConstants();
-    const getBlockSpy = jest.spyOn(alchemy.providerForChain(), 'getBlock').mockImplementation((blockNumber) => {
-      const base = { number: 22622961, timestamp: 1732035269 };
-      if (blockNumber === 'latest') {
-        return Promise.resolve({ number: 22622963, timestamp: 1732035273 });
-      }
-      return Promise.resolve({
-        number: blockNumber,
-        timestamp: base.timestamp + (blockNumber - base.number) * 2
+  describe('Finds Base block by timestamp', () => {
+    const DENIM = { number: 53556127, timestamp: 1793901601 };
+    const HEAD = 75700000;
+    // Base produced a block every 2 seconds, and since the Denim upgrade every 200 ms
+    const timestampOf = (number) =>
+      number < DENIM.number
+        ? 1732035269 + (number - 22622961) * 2
+        : DENIM.timestamp + Math.floor((number - DENIM.number) / 5);
+    let getBlockSpy;
+
+    beforeEach(() => {
+      mockPintoConstants();
+      getBlockSpy = jest.spyOn(alchemy.providerForChain(), 'getBlock').mockImplementation(async (blockNumber) => {
+        const number = blockNumber === 'latest' ? HEAD : blockNumber;
+        return number > HEAD ? null : { number, timestamp: timestampOf(number) };
       });
+      getBlockSpy.mockClear();
     });
-    getBlockSpy.mockClear();
 
-    const result = await BlockUtil.findBlockByTimestamp(1732035273);
+    test('Before the upgrade', async () => {
+      const result = await BlockUtil.findBlockByTimestamp(1732035273);
+      expect(result).toEqual({ number: 22622963, timestamp: 1732035273 });
+      expect(getBlockSpy).toHaveBeenCalledTimes(2);
 
-    expect(result).toEqual({ number: 22622963, timestamp: 1732035273 });
-    expect(getBlockSpy).toHaveBeenCalledTimes(1);
-    expect(getBlockSpy).toHaveBeenCalledWith(22622963);
+      // Between two blocks
+      const between = await BlockUtil.findBlockByTimestamp(1760000000);
+      expect(Math.abs(between.timestamp - 1760000000)).toEqual(1);
+    });
+
+    test('After the upgrade', async () => {
+      for (const timestamp of [DENIM.timestamp, DENIM.timestamp + 86400, timestampOf(HEAD) - 3600]) {
+        getBlockSpy.mockClear();
+        expect((await BlockUtil.findBlockByTimestamp(timestamp)).timestamp).toEqual(timestamp);
+        expect(getBlockSpy).toHaveBeenCalledTimes(2);
+      }
+    });
+
+    test('When the estimate is wrong', async () => {
+      jest.spyOn(ChainUtil, 'estimateBlock').mockReturnValue(30000000);
+      const timestamp = DENIM.timestamp + 86400;
+      expect((await BlockUtil.findBlockByTimestamp(timestamp)).timestamp).toEqual(timestamp);
+      expect(getBlockSpy.mock.calls.length).toBeLessThan(60);
+      ChainUtil.estimateBlock.mockRestore();
+    });
+
+    test('Outside of the available blocks', async () => {
+      expect((await BlockUtil.findBlockByTimestamp(timestampOf(HEAD) + 86400)).number).toEqual(HEAD);
+      expect((await BlockUtil.findBlockByTimestamp(1700000000)).number).toEqual(22622961);
+    });
   });
 
   describe('BigInt', () => {
