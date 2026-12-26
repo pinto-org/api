@@ -6,8 +6,9 @@ const {
 } = require('../../src/constants/raw/beanstalk-eth');
 const Contracts = require('../../src/datasources/contracts/contracts');
 const whitelistedSGResponse = require('../mock-responses/subgraph/silo-service/whitelistedTokens.json');
+const BeanstalkSubgraphRepository = require('../../src/repository/subgraph/beanstalk-subgraph');
 const { mockBeanstalkSG, mockWrappedSgReturnData } = require('../util/mock-sg');
-const { mockBeanstalkConstants } = require('../util/mock-constants');
+const { mockBeanstalkConstants, mockPintoConstants } = require('../util/mock-constants');
 const SiloService = require('../../src/service/silo-service');
 const { C } = require('../../src/constants/runtime-constants');
 
@@ -78,6 +79,34 @@ describe('SiloService', () => {
     expect(grownStalk.accounts[0].afterStemsDeployment[BEAN]).toEqual(500);
     expect(grownStalk.accounts[1].total).toEqual(5135);
     expect(grownStalk.accounts[1].afterStemsDeployment[UNRIPE_LP]).toEqual(0);
+  });
+
+  describe('grown stalk on Base', () => {
+    beforeEach(() => {
+      mockPintoConstants();
+    });
+
+    afterEach(() => {
+      mockBeanstalkConstants();
+    });
+
+    it('should use the 16 decimals of stalk', async () => {
+      jest
+        .spyOn(BeanstalkSubgraphRepository, 'getPreviouslyWhitelistedTokens')
+        .mockResolvedValueOnce({ all: [C().BEAN] });
+      jest.spyOn(Contracts, 'getBeanstalk').mockReturnValue({
+        balanceOfGrownStalk: jest.fn().mockResolvedValue(134291915594309592n)
+      });
+
+      const grownStalk = await getMigratedGrownStalk(['0xabcd'], defaultOptions);
+
+      expect(grownStalk.total).toEqual(13.43);
+      expect(grownStalk.accounts[0].breakdown[C().BEAN]).toEqual(13.43);
+    });
+
+    it('should have no accounts from before silo v3', async () => {
+      expect(await getUnmigratedGrownStalk(['0xabcd'], defaultOptions)).toEqual({ total: 0, accounts: [] });
+    });
   });
 
   describe('batchBdvs', () => {
