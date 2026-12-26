@@ -1,14 +1,14 @@
 import DepositDto from '../src/repository/dto/DepositDto';
 import TractorOrderDto from '../src/repository/dto/tractor/TractorOrderDto';
 import TractorExecutionDto from '../src/repository/dto/tractor/TractorExecutionDto';
-import SowV0OrderDto from '../src/repository/dto/tractor/SowV0OrderDto';
-import SowV0ExecutionDto from '../src/repository/dto/tractor/SowV0ExecutionDto';
+import SowV0OrderDto from '../src/repository/dto/tractor/SowOrderDto';
+import SowV0ExecutionDto from '../src/repository/dto/tractor/SowExecutionDto';
 import { TractorOrderType } from '../src/repository/postgres/models/types/types';
-import SnapshotSowV0Dto from '../src/repository/dto/tractor/SnapshotSowV0Dto';
-import SnapshotConvertUpV0Dto from '../src/repository/dto/tractor/SnapshotConvertUpV0Dto';
+import SnapshotSowV0Dto from '../src/repository/dto/tractor/SnapshotSowDto';
+import SnapshotConvertUpV0Dto from '../src/repository/dto/tractor/SnapshotConvertUpDto';
 import CombinedInflowSnapshotDto from '../src/repository/dto/inflow/CombinedInflowSnapshotDto';
-import ConvertUpV0ExecutionDto from '../src/repository/dto/tractor/ConvertUpV0ExecutionDto';
-import ConvertUpV0OrderDto from '../src/repository/dto/tractor/ConvertUpV0OrderDto';
+import ConvertUpV0ExecutionDto from '../src/repository/dto/tractor/ConvertUpExecutionDto';
+import ConvertUpV0OrderDto from '../src/repository/dto/tractor/ConvertUpOrderDto';
 
 export type DepositYield = {
   // Percentage growth in deposit's bdv
@@ -134,7 +134,7 @@ type BlueprintExecutionRequestParams = SowV0ExecutionRequestParams | ConvertUpV0
 type BlueprintExecutionResponse = SowV0ExecutionDto | ConvertUpV0ExecutionDto;
 
 export type TractorOrderRequest = {
-  orderType?: keyof TractorOrderType | 'KNOWN' | 'UKNOWN';
+  orderType?: keyof TractorOrderType | 'KNOWN' | 'UNKNOWN';
   blueprintHash?: string;
   publisher?: string;
   publishedBetween?: [Date, Date];
@@ -147,7 +147,7 @@ export type TractorOrderRequest = {
 };
 
 export type TractorExecutionRequest = {
-  orderType?: keyof TractorOrderType | 'KNOWN' | 'UKNOWN';
+  orderType?: keyof TractorOrderType | 'KNOWN' | 'UNKNOWN';
   blueprintHash?: string;
   nonce?: number;
   publisher?: string;
