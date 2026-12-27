@@ -512,7 +512,14 @@ paths:
     post:
       tags:
         - Silo
-      summary: Calculates and retrieves silo yields at a single season. Optional inputs allows refined control over the calculation.
+      summary: Retrieve Silo yields for one Season.
+      description: |
+        For the latest Season, the API reuses matching results and checks for a new
+        Season at most every 30 seconds per set of inputs. If it cannot refresh the
+        yields, it may return a cached result up to six hours old. Display the
+        response's `season` alongside the yields so readers can see their age.
+        Requests with an explicit `season` or options other than `initType`
+        bypass this fallback.
       operationId: siloYield
       requestBody:
         required: false
@@ -587,7 +594,7 @@ paths:
                 properties:
                   season:
                     type: integer
-                    description: Season number
+                    description: Season used to calculate the returned yields, which may be earlier than the current Season.
                   yields:
                     type: object
                     additionalProperties:
