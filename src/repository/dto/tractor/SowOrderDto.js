@@ -49,6 +49,7 @@ class SowOrderDto {
       this.runBlocksAfterSunrise = d.runBlocksAfterSunrise;
       this.slippageRatio = d.slippageRatio;
       this.referralAddress = d.referralAddress;
+      this.refreshCompletion();
     }
   }
 
@@ -66,7 +67,14 @@ class SowOrderDto {
       executionEvents.find((e) => e.name === 'Sow');
     this.pintoSownCounter += BigInt(sowEvt.args.beans);
     this.lastExecutedSeason = Number(await Contracts.getBeanstalk().season({ blockTag: sowEvt.rawLog.blockNumber }));
-    this.orderComplete = !!executionEvents.find((e) => e.name === 'SowOrderComplete');
+    this.orderComplete ||= executionEvents.some((e) => e.name === 'SowOrderComplete');
+    this.refreshCompletion();
+  }
+
+  refreshCompletion() {
+    // Some legacy receipts filled the entire order without a recorded completion
+    // event. Keep explicit completions for amounts below the minimum fill.
+    this.orderComplete ||= this.totalAmountToSow > 0n && BigInt(this.pintoSownCounter) >= BigInt(this.totalAmountToSow);
     if (this.orderComplete) {
       // Funding amounts could remain nonzero if there is capacity under the minimum amount to sow.
       this.amountFunded = 0n;
