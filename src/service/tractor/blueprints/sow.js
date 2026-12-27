@@ -1,3 +1,4 @@
+const { Op, col } = require('sequelize');
 const { C } = require('../../../constants/runtime-constants');
 const Contracts = require('../../../datasources/contracts/contracts');
 const InputError = require('../../../error/input-error');
@@ -419,13 +420,18 @@ class TractorSowService extends Blueprint {
   }
 
   static orderRequestParams(blueprintParams) {
-    const where = {};
-    if (blueprintParams) {
-      if (blueprintParams.orderComplete !== undefined) {
-        where.orderComplete = { [Sequelize.Op.eq]: blueprintParams.orderComplete };
-      }
+    if (blueprintParams?.orderComplete === undefined) return {};
+    // Mirror SowOrderDto.refreshCompletion for already-indexed records.
+    const total = col('totalAmountToSow');
+    if (blueprintParams.orderComplete) {
+      return {
+        [Op.or]: [{ orderComplete: true }, { totalAmountToSow: { [Op.gt]: 0 }, pintoSownCounter: { [Op.gte]: total } }]
+      };
     }
-    return where;
+    return {
+      orderComplete: false,
+      [Op.or]: [{ totalAmountToSow: { [Op.lte]: 0 } }, { pintoSownCounter: { [Op.lt]: total } }]
+    };
   }
 
   static validateExecutionParams(blueprintParams) {
