@@ -1,4 +1,4 @@
-const Router = require('koa-router');
+const Router = require('@koa/router');
 const CombinedInflowService = require('../service/inflow/combined-inflow-service');
 const RestParsingUtil = require('../utils/rest-parsing');
 const InputError = require('../error/input-error');

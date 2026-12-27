@@ -4,7 +4,7 @@ const { TractorOrderType } = require('../repository/postgres/models/types/types'
 const SnapshotSowService = require('../service/tractor/snapshots/snapshot-sow-service');
 const TractorService = require('../service/tractor/tractor-service');
 
-const Router = require('koa-router');
+const Router = require('@koa/router');
 const RestParsingUtil = require('../utils/rest-parsing');
 const SnapshotConvertUpService = require('../service/tractor/snapshots/snapshot-convert-up-service');
 const router = new Router({
