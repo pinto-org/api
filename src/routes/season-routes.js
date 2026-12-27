@@ -1,4 +1,4 @@
-const Router = require('koa-router');
+const Router = require('@koa/router');
 const SeasonService = require('../service/season-service');
 const InputError = require('../error/input-error');
 const router = new Router({

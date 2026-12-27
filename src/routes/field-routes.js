@@ -1,6 +1,6 @@
 const FieldService = require('../service/field-service');
 
-const Router = require('koa-router');
+const Router = require('@koa/router');
 const router = new Router({
   prefix: '/field'
 });
