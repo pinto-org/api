@@ -1,4 +1,5 @@
 const TractorConstants = require('../../constants/tractor');
+const blueprintType = require('./blueprints/blueprint-type');
 const { sequelize, Sequelize } = require('../../repository/postgres/models');
 const TractorExecutionAssembler = require('../../repository/postgres/models/assemblers/tractor/tractor-execution-assembler');
 const TractorOrderAssembler = require('../../repository/postgres/models/assemblers/tractor/tractor-order-assembler');
@@ -65,7 +66,12 @@ class TractorService {
       ]);
       return { orders, total, lastUpdated: tractorMeta.lastUpdate };
     });
-    let orderDtos = orders.map((d) => TractorOrderAssembler.fromModel(d));
+    let orderDtos = orders.map((row) => {
+      const order = TractorOrderAssembler.fromModel(row);
+      const label = blueprintType(row);
+      if (label) order.blueprintType = label;
+      return order;
+    });
 
     // Group orders by type
     const ordersByType = orderDtos.reduce((acc, order) => {
@@ -153,7 +159,12 @@ class TractorService {
       ]);
       return { executions, total, lastUpdated: tractorMeta.lastUpdate };
     });
-    let executionDtos = executions.map((d) => TractorExecutionAssembler.fromModel(d));
+    let executionDtos = executions.map((row) => {
+      const execution = TractorExecutionAssembler.fromModel(row);
+      const label = blueprintType(row.TractorOrder);
+      if (label) execution.orderInfo.blueprintType = label;
+      return execution;
+    });
 
     // Group executions by order type
     const executionsByType = executionDtos.reduce((acc, execution) => {

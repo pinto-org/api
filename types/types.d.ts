@@ -161,11 +161,13 @@ export type TractorExecutionRequest = {
 
 // Combines base order with blueprint-specific data
 type TractorOrderResponse = TractorOrderDto & {
+  blueprintType?: 'MOW_PLANT_HARVEST';
   blueprintData?: BlueprintOrderResponse;
 };
 
 // Combines base execution with blueprint-specific data
 type TractorExecutionResponse = TractorExecutionDto & {
+  orderInfo?: TractorExecutionDto['orderInfo'] & { blueprintType?: 'MOW_PLANT_HARVEST' };
   blueprintData?: BlueprintExecutionResponse;
 };
 

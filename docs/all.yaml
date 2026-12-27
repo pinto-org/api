@@ -14,14 +14,19 @@ tags:
   - name: Snapshot (DEPRECATED)
   - name: Tractor
     description: |
-      Orders are recognised by the Blueprint contract that they call:
+      The indexed `orderType` determines which filters and Blueprint-specific data apply.
 
-      | Blueprint | orderType |
-      | --- | --- |
-      | Sow, including the referral, redemption and timestamp versions | `SOW` |
-      | Convert Up | `CONVERT_UP` |
-      | Mow, Plant and Harvest | `null` |
-      | Anything else | `null` |
+      | Blueprint | orderType | Optional blueprintType |
+      | --- | --- | --- |
+      | Sow, including the referral, redemption and timestamp versions | `SOW` | omitted |
+      | Convert Up | `CONVERT_UP` | omitted |
+      | Mow, Plant and Harvest | `null` | `MOW_PLANT_HARVEST` |
+      | Anything else | `null` | omitted |
+
+      Orders can include a display label in `blueprintType`. Executions carry the same label in `orderInfo.blueprintType`.
+      The label identifies a single static `advancedFarm` → `advancedPipe` → `mowPlantHarvestBlueprint` call to
+      `0x35ac5018678a4b385c7789dfbe1fdfbda300d293` on Base. Mixed calls, operator paste instructions, nonzero pipe
+      value and unsupported encodings leave the label absent. The label does not indicate which actions ran.
 
       Orders whose `orderType` is `null` have no `blueprintData`. Use the `UNKNOWN` filter to find them, and read their
       parameters from `data`, which holds the signed `advancedFarm` call.
@@ -1115,8 +1120,12 @@ paths:
                             - SOW
                             - CONVERT_UP
                             - null
-                          description: Type of the order, null if the API does not know its Blueprint
+                          description: Indexed type of the order, null for Mow, Plant and Harvest and other unindexed types
                           example: "SOW"
+                        blueprintType:
+                          type: string
+                          enum: [MOW_PLANT_HARVEST]
+                          description: Optional display label for a recognized Mow, Plant and Harvest order
                         publisher:
                           type: string
                           description: Address of the publisher
@@ -1297,6 +1306,10 @@ paths:
                                 - SOW
                                 - CONVERT_UP
                                 - null
+                            blueprintType:
+                              type: string
+                              enum: [MOW_PLANT_HARVEST]
+                              description: Optional display label from the published order
                             publisher:
                               type: string
                         blueprintData:
