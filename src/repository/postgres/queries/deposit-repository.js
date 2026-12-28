@@ -25,9 +25,15 @@ class DepositRepository {
     };
     // Apply optional values when provided
     options.where = this._constructFindWhere(criteriaList, lambdaBdvChange);
-    if (sort) {
-      options.order = this._constructFindSort(sort);
-    }
+    // Many deposits have the same Lambda change. End every page order with
+    // the unique deposit key so LIMIT/OFFSET cannot split ties inconsistently.
+    options.order = [
+      ...(sort ? this._constructFindSort(sort) : []),
+      ['chain', 'ASC'],
+      ['account', 'ASC'],
+      ['tokenId', 'ASC'],
+      ['stem', 'ASC']
+    ];
     options.limit = limit;
     if (skip) {
       options.offset = skip;

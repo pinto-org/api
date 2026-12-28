@@ -1,3 +1,4 @@
+const { isRetired, retiredAtBlock } = require('./blueprints/retired-routes');
 const TractorConstants = require('../../constants/tractor');
 const blueprintType = require('./blueprints/blueprint-type');
 const { sequelize, Sequelize } = require('../../repository/postgres/models');
@@ -114,6 +115,10 @@ class TractorService {
     const executionStats = await TractorExecutionRepository.getOrdersStats(orderDtos.map((o) => o.blueprintHash));
     for (const order of orderDtos) {
       order.executionStats = executionStats[order.blueprintHash];
+      // Preserve lifecycle, funding and historical eligibility. This is route metadata only.
+      if (!order.cancelled && !order.blueprintData?.orderComplete && isRetired(order.data, lastUpdated)) {
+        order.retiredAtBlock = retiredAtBlock;
+      }
     }
 
     return {

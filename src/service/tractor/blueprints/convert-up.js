@@ -1,3 +1,4 @@
+const { activeRoutes } = require('./retired-routes');
 const { TractorOrderType, stalkModeToInt } = require('../../../repository/postgres/models/types/types');
 const Blueprint = require('./blueprint');
 const { sequelize, Sequelize } = require('../../../repository/postgres/models');
@@ -48,6 +49,7 @@ class TractorConvertUpService extends Blueprint {
       })
     ).orders;
 
+    ({ orders, siloUpdateAccounts } = activeRoutes(orders, blockNumber, siloUpdateAccounts));
     if (orders.length === 0) {
       // Nothing to update
       return;

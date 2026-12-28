@@ -1,3 +1,4 @@
+const { retiredHashes } = require('../blueprints/retired-routes');
 const { C } = require('../../../constants/runtime-constants');
 const {
   TRACTOR_EXECUTION_SOW_TABLE,
@@ -34,19 +35,22 @@ class SnapshotSowService extends TractorSnapshotService {
     const e = TRACTOR_EXECUTION_TABLE.env;
     const osow = TRACTOR_ORDER_SOW_TABLE.env;
     const esow = TRACTOR_EXECUTION_SOW_TABLE.env;
+    const transaction = AsyncContext.getOrUndef('transaction');
+    const hashes = await retiredHashes(sequelize.models.TractorOrder, 'SOW', snapshotBlock, transaction);
+    const live = hashes.length ? ' AND osow."blueprintHash" NOT IN (:retiredHashes)' : '';
     const [[result]] = await sequelize.query(
       // There should perhaps also be a sum_cascade_below_line_length
       `SELECT
         (SELECT COALESCE(SUM(beans), 0) FROM ${esow}) AS sum_beans,
         (SELECT COALESCE(SUM(pods), 0) FROM ${esow}) AS sum_pods,
-        (SELECT COALESCE(SUM(osow."cascadeAmountFunded"), 0) FROM ${o} o, ${osow} osow WHERE osow."minTemp" <= ${Number(temperature)} AND o."blueprintHash" = osow."blueprintHash" AND NOT o.cancelled AND NOT osow."orderComplete") AS sum_cascade_below_temp,
-        (SELECT COALESCE(SUM(osow."cascadeAmountFunded"), 0) FROM ${o} o, ${osow} osow WHERE o."blueprintHash" = osow."blueprintHash" AND NOT o.cancelled AND NOT osow."orderComplete") AS sum_cascade_total,
-        (SELECT COALESCE(SUM(LEAST(osow."cascadeAmountFunded", osow."maxAmountToSowPerSeason")), 0) FROM ${osow} osow WHERE osow."minTemp" <= ${Number(temperature)}) AS max_sow_this_season,
+        (SELECT COALESCE(SUM(osow."cascadeAmountFunded"), 0) FROM ${o} o, ${osow} osow WHERE osow."minTemp" <= ${Number(temperature)} AND o."blueprintHash" = osow."blueprintHash" AND NOT o.cancelled AND NOT osow."orderComplete"${live}) AS sum_cascade_below_temp,
+        (SELECT COALESCE(SUM(osow."cascadeAmountFunded"), 0) FROM ${o} o, ${osow} osow WHERE o."blueprintHash" = osow."blueprintHash" AND NOT o.cancelled AND NOT osow."orderComplete"${live}) AS sum_cascade_total,
+        (SELECT COALESCE(SUM(LEAST(osow."cascadeAmountFunded", osow."maxAmountToSowPerSeason")), 0) FROM ${osow} osow WHERE osow."minTemp" <= ${Number(temperature)}${live}) AS max_sow_this_season,
         (SELECT COALESCE(SUM(o."beanTip"), 0) FROM ${o} o JOIN ${e} e ON o."blueprintHash" = e."blueprintHash" WHERE o."orderType" = 'SOW') AS sum_paid_tips,
-        (SELECT COALESCE(MAX(o."beanTip"), 0) FROM ${o} o, ${osow} osow WHERE o."blueprintHash" = osow."blueprintHash" AND NOT o.cancelled AND NOT osow."orderComplete" AND osow."amountFunded" > 0 AND o."lastExecutableSeason" = ${season}) AS max_bean_tip,
+        (SELECT COALESCE(MAX(o."beanTip"), 0) FROM ${o} o, ${osow} osow WHERE o."blueprintHash" = osow."blueprintHash" AND NOT o.cancelled AND NOT osow."orderComplete" AND osow."amountFunded" > 0 AND o."lastExecutableSeason" = ${season}${live}) AS max_bean_tip,
         (SELECT COUNT(*) FROM ${esow}) AS count_executions,
         (SELECT COUNT(DISTINCT o."publisher") FROM ${o} o WHERE o."orderType" = 'SOW') AS unique_publishers;`,
-      { transaction: AsyncContext.getOrUndef('transaction') }
+      { transaction, replacements: hashes.length ? { retiredHashes: hashes } : undefined }
     );
 
     const dto = SnapshotSowDto.fromLiveSnapshot({
