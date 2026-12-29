@@ -1118,7 +1118,9 @@ paths:
       tags:
         - Tractor
       summary: Get tractor orders
-      description: Returns all published tractor orders matching the requested criteria, including further information about known blueprints
+      description: >-
+        Returns all published tractor orders matching the requested criteria, including further information about known blueprints.
+        An order can remain uncancelled and partially filled after its Blueprint loses approval. Check the target address and function selector in the signed order against the [PI-19 list](https://pinto.money/pi/19/#other-contract-parameter-changes) and simulate the fill against the current protocol state before submitting it.
       requestBody:
         required: true
         content:
@@ -1248,10 +1250,18 @@ paths:
                         cancelled:
                           type: boolean
                           description: Whether the order is cancelled
+                        retiredAtBlock:
+                          type: integer
+                          example: 75996939
+                          description: >-
+                            Base block at which the protocol revoked approval for the signed Blueprint address and selector.
+                            The API includes this field for a recognized retired route once the indexer reaches that block, unless the order is cancelled or marked complete.
+                            Funding estimates can be stale. An absent field does not establish eligibility.
                         lastExecutableSeason:
                           type: integer
                           nullable: true
-                          description: Latest season in which the protocol's conditions allowed this order to be executed
+                          description: >-
+                            Most recent Season in which the order met the market conditions checked by the API. This field does not verify that the Blueprint is still approved or that a fill will succeed.
                         blueprintData:
                           nullable: true
                           description: Parameters and progress of the order, null if orderType is null

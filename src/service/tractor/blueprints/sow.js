@@ -1,3 +1,4 @@
+const { activeRoutes } = require('./retired-routes');
 const { Op, col } = require('sequelize');
 const { C } = require('../../../constants/runtime-constants');
 const Contracts = require('../../../datasources/contracts/contracts');
@@ -49,6 +50,7 @@ class TractorSowService extends Blueprint {
       })
     ).orders;
 
+    ({ orders, siloUpdateAccounts } = activeRoutes(orders, blockNumber, siloUpdateAccounts));
     if (orders.length === 0) {
       // Nothing to update
       return;

@@ -1,3 +1,4 @@
+const { retiredHashes } = require('../blueprints/retired-routes');
 const { C } = require('../../../constants/runtime-constants');
 const {
   TRACTOR_ORDER_CONVERT_UP_TABLE,
@@ -29,6 +30,9 @@ class SnapshotConvertUpService extends TractorSnapshotService {
     const e = TRACTOR_EXECUTION_TABLE.env;
     const oconv = TRACTOR_ORDER_CONVERT_UP_TABLE.env;
     const econv = TRACTOR_EXECUTION_CONVERT_UP_TABLE.env;
+    const transaction = AsyncContext.getOrUndef('transaction');
+    const hashes = await retiredHashes(sequelize.models.TractorOrder, 'CONVERT_UP', snapshotBlock, transaction);
+    const live = hashes.length ? ' AND oconv."blueprintHash" NOT IN (:retiredHashes)' : '';
     const [[result]] = await sequelize.query(
       // There should perhaps also be a sum_cascade_below_line_length
       `SELECT
@@ -37,13 +41,13 @@ class SnapshotConvertUpService extends TractorSnapshotService {
         (SELECT COALESCE(SUM("gsBonusBdv"), 0) FROM ${econv}) AS sum_gs_bonus_bdv,
         (SELECT COALESCE(SUM("gsPenaltyStalk"), 0) FROM ${econv}) AS sum_gs_penalty_stalk,
         (SELECT COALESCE(SUM("gsPenaltyBdv"), 0) FROM ${econv}) AS sum_gs_penalty_bdv,
-        (SELECT COALESCE(SUM(oconv."cascadeAmountFunded"), 0) FROM ${o} o, ${oconv} oconv WHERE o."blueprintHash" = oconv."blueprintHash" AND NOT o.cancelled AND NOT oconv."orderComplete") AS sum_cascade_total,
-        (SELECT COALESCE(SUM(oconv."cascadeAmountFunded"), 0) FROM ${o} o, ${oconv} oconv WHERE o."blueprintHash" = oconv."blueprintHash" AND NOT o.cancelled AND NOT oconv."orderComplete" AND o."lastExecutableSeason" = ${season}) AS sum_cascade_executable,
+        (SELECT COALESCE(SUM(oconv."cascadeAmountFunded"), 0) FROM ${o} o, ${oconv} oconv WHERE o."blueprintHash" = oconv."blueprintHash" AND NOT o.cancelled AND NOT oconv."orderComplete"${live}) AS sum_cascade_total,
+        (SELECT COALESCE(SUM(oconv."cascadeAmountFunded"), 0) FROM ${o} o, ${oconv} oconv WHERE o."blueprintHash" = oconv."blueprintHash" AND NOT o.cancelled AND NOT oconv."orderComplete" AND o."lastExecutableSeason" = ${season}${live}) AS sum_cascade_executable,
         (SELECT COALESCE(SUM(o."beanTip"), 0) FROM ${o} o JOIN ${e} e ON o."blueprintHash" = e."blueprintHash" WHERE o."orderType" = 'CONVERT_UP') AS sum_paid_tips,
-        (SELECT COALESCE(MAX(o."beanTip"), 0) FROM ${o} o, ${oconv} oconv WHERE o."blueprintHash" = oconv."blueprintHash" AND NOT o.cancelled AND NOT oconv."orderComplete" AND oconv."amountFunded" > 0 AND o."lastExecutableSeason" = ${season}) AS max_bean_tip,
+        (SELECT COALESCE(MAX(o."beanTip"), 0) FROM ${o} o, ${oconv} oconv WHERE o."blueprintHash" = oconv."blueprintHash" AND NOT o.cancelled AND NOT oconv."orderComplete" AND oconv."amountFunded" > 0 AND o."lastExecutableSeason" = ${season}${live}) AS max_bean_tip,
         (SELECT COUNT(*) FROM ${econv}) AS count_executions,
         (SELECT COUNT(DISTINCT o."publisher") FROM ${o} o WHERE o."orderType" = 'CONVERT_UP') AS unique_publishers;`,
-      { transaction: AsyncContext.getOrUndef('transaction') }
+      { transaction, replacements: hashes.length ? { retiredHashes: hashes } : undefined }
     );
 
     const dto = SnapshotConvertUpDto.fromLiveSnapshot({

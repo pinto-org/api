@@ -161,6 +161,7 @@ export type TractorExecutionRequest = {
 
 // Combines base order with blueprint-specific data
 type TractorOrderResponse = TractorOrderDto & {
+  retiredAtBlock?: number;
   blueprintType?: 'MOW_PLANT_HARVEST';
   blueprintData?: BlueprintOrderResponse;
 };
