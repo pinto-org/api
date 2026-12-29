@@ -88,18 +88,19 @@ class DepositRepository {
   static _constructFindSort(sort) {
     const SORT_OPTONS = {
       'bdv|absolute': 'ABS("bdvOnLambda" - "depositedBdv")',
-      'bdv|relative': 'ABS("bdvOnLambda" - "depositedBdv") / "depositedBdv"',
+      'bdv|relative': 'ABS("bdvOnLambda" - "depositedBdv") / NULLIF("depositedBdv", 0)',
       'stalk|absolute': 'ABS("stalkOnLambda" - "currentStalk")',
-      'stalk|relative': 'ABS("stalkOnLambda" - "currentStalk") / "currentStalk"',
+      'stalk|relative': 'ABS("stalkOnLambda" - "currentStalk") / NULLIF("currentStalk", 0)',
       'seeds|absolute': 'ABS("seedsOnLambda" - "currentSeeds")',
-      'seeds|relative': 'ABS("seedsOnLambda" - "currentSeeds") / "currentSeeds"'
+      'seeds|relative': 'ABS("seedsOnLambda" - "currentSeeds") / NULLIF("currentSeeds", 0)'
     };
     const sqlLiteral = SORT_OPTONS[`${sort.field}|${sort.type}`];
     if (!sqlLiteral) {
       throw new InputError('Invalid sort options provided');
     }
 
-    return [[Sequelize.literal(sqlLiteral), 'DESC']];
+    // A deposit without a current value has no relative change. It is ranked last instead of dividing by zero.
+    return [[Sequelize.literal(sqlLiteral), sort.type === 'relative' ? 'DESC NULLS LAST' : 'DESC']];
   }
 }
 
