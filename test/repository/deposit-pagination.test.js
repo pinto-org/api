@@ -32,15 +32,26 @@ describe('Deposit pagination', () => {
     ['bdv', 'bdvOnLambda', 'depositedBdv'],
     ['stalk', 'stalkOnLambda', 'currentStalk'],
     ['seeds', 'seedsOnLambda', 'currentSeeds']
-  ])('preserves %s ranking and breaks ties across page boundaries', async (field, next, current) => {
-    for (const type of ['absolute', 'relative']) {
-      const rank = `ABS("${next}" - "${current}")` + (type === 'relative' ? ` / "${current}"` : '');
-      for (const skip of [0, 100, 9700, 11000]) {
-        await DepositRepository.findAllWithOptions({ sort: { field, type }, limit: 100, skip });
-        expect(db.query.mock.lastCall[0]).toContain(
-          `ORDER BY ${rank} DESC, ${uniqueOrder} LIMIT 100${skip ? ` OFFSET ${skip}` : ''};`
-        );
-      }
+  ])('preserves absolute %s ranking and breaks ties across page boundaries', async (field, next, current) => {
+    for (const skip of [0, 100, 9700, 11000]) {
+      await DepositRepository.findAllWithOptions({ sort: { field, type: 'absolute' }, limit: 100, skip });
+      expect(db.query.mock.lastCall[0]).toContain(
+        `ORDER BY ABS("${next}" - "${current}") DESC, ${uniqueOrder} LIMIT 100${skip ? ` OFFSET ${skip}` : ''};`
+      );
+    }
+  });
+
+  test.each([
+    ['bdv', 'bdvOnLambda', 'depositedBdv'],
+    ['stalk', 'stalkOnLambda', 'currentStalk'],
+    ['seeds', 'seedsOnLambda', 'currentSeeds']
+  ])('ranks deposits with zero current %s last in the relative sort', async (field, next, current) => {
+    const rank = `ABS("${next}" - "${current}") / NULLIF("${current}", 0) DESC NULLS LAST`;
+    for (const skip of [0, 100, 9700, 11000]) {
+      await DepositRepository.findAllWithOptions({ sort: { field, type: 'relative' }, limit: 100, skip });
+      expect(db.query.mock.lastCall[0]).toContain(
+        `ORDER BY ${rank}, ${uniqueOrder} LIMIT 100${skip ? ` OFFSET ${skip}` : ''};`
+      );
     }
   });
 
